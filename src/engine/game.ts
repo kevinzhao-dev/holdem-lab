@@ -46,17 +46,17 @@ export interface DefaultSeatSpec {
 export const DEFAULT_6MAX_SEATS: DefaultSeatSpec[] = [
   { name: '你 (Hero)', isHuman: true },
   {
-    name: 'Claude · TAG常客',
+    name: 'Mia · 緊兇常客',
     isHuman: false,
     aiConfig: { provider: 'builtin-gto', persona: 'tag-reg', effort: 'low' },
   },
   {
-    name: 'Codex · LAG高壓',
+    name: 'Leo · 鬆兇高壓',
     isHuman: false,
     aiConfig: { provider: 'builtin-gto', persona: 'lag-crusher', effort: 'low' },
   },
   {
-    name: 'AGY · GTO均衡',
+    name: 'Ada · GTO均衡',
     isHuman: false,
     aiConfig: { provider: 'builtin-gto', persona: 'gto-pro', effort: 'low' },
   },
@@ -75,7 +75,7 @@ export const DEFAULT_6MAX_SEATS: DefaultSeatSpec[] = [
 export const DEFAULT_HU_SEATS: DefaultSeatSpec[] = [
   { name: '你 (Hero)', isHuman: true },
   {
-    name: 'AGY · GTO單挑王',
+    name: 'Ada · GTO單挑王',
     isHuman: false,
     aiConfig: { provider: 'builtin-gto', persona: 'gto-pro', effort: 'low' },
   },
@@ -802,8 +802,10 @@ function finishHand(state: GameState): HandSummary {
     wonBySeat.set(a.seatIndex, (wonBySeat.get(a.seatIndex) ?? 0) + a.amount);
   }
 
-  // Update accurate HUD stats for every active seat in this hand
-  updateHUDStats(state, wonBySeat);
+  // Update accurate HUD stats for every active seat in this hand (training drills don't count)
+  if (!state.activeScenarioId) {
+    updateHUDStats(state, wonBySeat);
+  }
 
   const heroSeat = state.seats.find((s) => s.isHuman) ?? state.seats[0];
   const heroWon = wonBySeat.get(heroSeat.seatIndex) ?? 0;
@@ -843,6 +845,7 @@ function finishHand(state: GameState): HandSummary {
     winners: [...awards],
     heroAudits: [...state.currentHandAudits],
     totalEvLossBb,
+    scenarioTitle: state.activeScenarioTitle,
   };
 }
 

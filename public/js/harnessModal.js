@@ -51,7 +51,7 @@ export function renderHarnessModal(harnessData, view, callbacks) {
           <td><input class="seat-name-input" value="${escapeHtml(s.name)}" style="width:140px;" /></td>
           <td>
             <select class="seat-provider-select">
-              <option value="builtin-gto" ${prov === 'builtin-gto' ? 'selected' : ''}>Built-in GTO (極速)</option>
+              <option value="builtin-gto" ${prov === 'builtin-gto' ? 'selected' : ''}>內建引擎（即時）</option>
               <option value="agy" ${prov === 'agy' ? 'selected' : ''}>Antigravity (agy OAuth)</option>
               <option value="claude" ${prov === 'claude' ? 'selected' : ''}>Claude Code (claude OAuth)</option>
               <option value="codex" ${prov === 'codex' ? 'selected' : ''}>Codex CLI (codex OAuth)</option>
@@ -79,8 +79,8 @@ export function renderHarnessModal(harnessData, view, callbacks) {
         💡 <strong>安全隔離設計：</strong>所有外部 Agent Harness 皆只會收到<strong>自己的兩張底牌 + 公開牌面與歷史</strong>，絕不洩漏你的底牌。
       </div>
       <div style="display:flex; gap:6px; flex-wrap:wrap;">
-        <button id="btn-preset-all-harnesses" class="small-btn primary">⚡ 一鍵啟用 agy + claude + codex 混戰桌</button>
-        <button id="btn-preset-all-gto" class="small-btn">🚀 全部切換內建高速 GTO</button>
+        <button id="btn-preset-all-harnesses" class="small-btn primary">⚡ 一鍵讓 Claude / Codex / AGY 上桌</button>
+        <button id="btn-preset-all-gto" class="small-btn">全部改回內建引擎</button>
       </div>
     </div>
 
@@ -143,18 +143,23 @@ export function renderHarnessModal(harnessData, view, callbacks) {
       callbacks.onNotify('未偵測到 agy / claude / codex CLI，請先於終端安裝並登入。');
       return;
     }
+    const LABEL = { claude: 'Claude', codex: 'Codex', agy: 'AGY' };
     for (let i = 0; i < aiSeats.length; i++) {
       const seat = aiSeats[i];
-      // Assign real harnesses to the first 3 seats (or cycle in HU) so hands stay lively
+      // Real harnesses on the first seats; the rest stay on the instant built-in engine so hands keep moving
       const prov = i < picks.length ? picks[i] : 'builtin-gto';
-      await callbacks.onUpdateSeat(seat.seatIndex, { provider: prov });
+      const personaId = seat.aiConfig?.persona ?? 'gto-pro';
+      const personaZh = (view.personas.find((p) => p.id === personaId)?.nameZh ?? '').split(' (')[0];
+      const patch = { provider: prov };
+      if (prov !== 'builtin-gto') patch.name = `${LABEL[prov]} · ${personaZh}`;
+      await callbacks.onUpdateSeat(seat.seatIndex, patch, true);
     }
-    callbacks.onNotify(`已指派 ${picks.join(' / ').toUpperCase()} 上桌對戰！`);
+    callbacks.onNotify(`已讓 ${picks.map((p) => LABEL[p]).join(' / ')} 上桌！外部 AI 每次決策約需 5–30 秒。`);
   });
 
   document.getElementById('btn-preset-all-gto')?.addEventListener('click', async () => {
     for (const seat of aiSeats) {
-      await callbacks.onUpdateSeat(seat.seatIndex, { provider: 'builtin-gto' });
+      await callbacks.onUpdateSeat(seat.seatIndex, { provider: 'builtin-gto' }, true);
     }
     callbacks.onNotify('全部 AI 座位已切換至內建高速 GTO 引擎！');
   });

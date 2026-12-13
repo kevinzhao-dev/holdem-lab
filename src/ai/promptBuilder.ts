@@ -1,3 +1,4 @@
+import { analyzeDecision } from '../analytics/decisionEngine.ts';
 import { detectDrawsAndOuts, estimateEquityMonteCarlo } from '../analytics/equity.ts';
 import { analyzeBoardTexture } from '../analytics/texture.ts';
 import { formatCardPretty } from '../engine/deck.ts';
@@ -75,7 +76,17 @@ export function buildAgentDecisionPrompt(state: GameState, seatIndex: number): s
     1,
     state.seats.filter((s) => s.seatIndex !== seatIndex && !s.sittingOut && !s.folded).length,
   );
-  const eq = estimateEquityMonteCarlo(seat.holeCards, state.board, activeOpps, 350);
+  // Range-aware math from PUBLIC information only (positions + betting lines), never other hole cards.
+  const analysis = analyzeDecision(state, seatIndex, { iterations: 500 });
+  const eq = analysis?.equity ?? estimateEquityMonteCarlo(seat.holeCards, state.board, activeOpps, 350);
+  const rangeLines = analysis
+    ? analysis.villains.map((v) => `- ${v.position} ${v.name}: line "${v.lineZh}" → est. range ≈ ${v.widthPct}% of hands`).join('\n')
+    : '';
+  const evLines = analysis
+    ? analysis.options
+        .map((o) => `- ${o.action}${o.amount ? ` ${o.amount}` : ''}: EV ≈ ${o.evBb >= 0 ? '+' : ''}${o.evBb} BB${o.foldEqPct !== undefined ? ` (fold-equity ${o.foldEqPct}%, equity when called ${o.eqWhenCalledPct}%)` : ''}`)
+        .join('\n')
+    : '';
   const evalNow =
     state.board.length >= 3 ? evaluateHand([...seat.holeCards, ...state.board]) : null;
   const outs = detectDrawsAndOuts(seat.holeCards, state.board);
@@ -122,7 +133,7 @@ export function buildAgentDecisionPrompt(state: GameState, seatIndex: number): s
     `Hole Cards: ${seat.holeCards.map(formatCardPretty).join(' ')} (${seat.holeCards.map((c) => c.code).join(' ')})`,
     `Position: ${seat.position} | Your Stack: ${seat.chips} | Your Street Bet: ${seat.streetBet}`,
     `Current Made Hand: ${evalNow ? evalNow.descriptionEn : 'Preflop'}`,
-    `Estimated Equity vs ${activeOpps} opponent(s): ${eq.equityPct}% | Pot Odds to Call: ${potOddsPct}%`,
+    `Estimated Equity vs opponents' estimated ranges: ${eq.equityPct}% | Pot Odds to Call: ${potOddsPct}%`,
     outs.estimatedOuts > 0 ? `Draws: ${outs.draws.map((d) => `${d.labelEn} (${d.outs} outs)`).join(', ')}` : 'Draws: None',
     '',
     `=== PUBLIC TABLE STATE ===`,
@@ -136,6 +147,11 @@ export function buildAgentDecisionPrompt(state: GameState, seatIndex: number): s
     '',
     `=== ACTION HISTORY ===`,
     recentActions,
+    '',
+    rangeLines ? `=== OPPONENT RANGE ESTIMATES (from public actions) ===\n${rangeLines}` : '',
+    evLines
+      ? `=== MATH ENGINE EV ESTIMATES (advisory; adjust for your persona and reads) ===\n${evLines}`
+      : '',
     '',
     `=== LEGAL ACTIONS (YOU MUST CHOOSE ONE OF THESE) ===`,
     legalList.join(' | '),

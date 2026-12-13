@@ -4,127 +4,92 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>HoldemLab — AI 德州撲克教學與 Agent Harness 實戰訓練室</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect rx='14' width='64' height='64' fill='%2317a86c'/%3E%3Ctext x='32' y='45' font-size='38' text-anchor='middle' fill='%23032215'%3E%E2%99%A0%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Top Navigation Bar -->
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand">
-          <span class="brand-suit">♠</span>
+          <span class="brand-mark">♠</span>
           <div>
             <h1>HoldemLab</h1>
             <span class="brand-sub">AI 德州撲克科學訓練室</span>
           </div>
         </div>
 
-        <div class="mode-switcher" role="group" aria-label="遊戲模式">
+        <div class="segmented" role="group" aria-label="遊戲模式">
           <button class="mode-btn active" data-mode="cash-6max">6-Max 現金桌</button>
-          <button class="mode-btn" data-mode="heads-up">Heads-Up 1v1</button>
-          <button class="mode-btn" data-mode="sng-6max">SNG 盲注漸升</button>
+          <button class="mode-btn" data-mode="heads-up">單挑 1v1</button>
+          <button class="mode-btn" data-mode="sng-6max">SNG 錦標賽</button>
         </div>
 
-        <div id="table-meta-pill" class="meta-pill">
-          Hand #0 · Blinds 5/10
-        </div>
+        <div id="table-meta-pill" class="meta-pill">Hand #0</div>
       </div>
 
       <div class="topbar-right">
-        <label class="toggle-chip" title="開啟時即時顯示勝率、底池賠率與 GTO 建議；關閉則模擬真人實戰並於牌後復盤">
+        <label class="switch" title="開啟：即時顯示勝率、對手範圍、EV 與教練建議。關閉：模擬真人實戰，所有提示在本手結束後才揭曉。">
           <input type="checkbox" id="coach-mode-toggle" checked />
-          <span class="toggle-label">🎓 即時教學</span>
+          <span class="track"></span>
+          <span>即時教學</span>
         </label>
-
-        <label class="toggle-chip" title="職業牌手慣用四色牌面：黑桃黑、紅心紅、方塊藍、梅花綠，避免看錯同花">
+        <label class="switch" title="四色牌面：♠黑 ♥紅 ♦藍 ♣綠，避免看錯同花">
           <input type="checkbox" id="four-color-toggle" checked />
-          <span class="toggle-label">♦ 四色牌面</span>
+          <span class="track"></span>
+          <span>四色牌</span>
         </label>
-
-        <button id="btn-open-harness" class="nav-btn accent">
-          🤖 AI Harness 設定
-        </button>
-        <button id="btn-open-learn" class="nav-btn">
-          📚 撲克學院 &amp; 情境題
-        </button>
-        <button id="btn-new-table" class="nav-btn ghost" title="重設籌碼與牌局紀錄">
-          ↻ 重開牌桌
-        </button>
+        <button id="btn-open-harness" class="nav-btn accent"><span class="ico">🤖</span>AI 對手設定</button>
+        <button id="btn-open-learn" class="nav-btn"><span class="ico">📚</span>學院 &amp; 情境題</button>
+        <button id="btn-new-table" class="nav-btn ghost" title="重設籌碼與牌局紀錄">↻ 重開牌桌</button>
       </div>
     </header>
 
-    <!-- Main 2-Column Workspace -->
     <main class="workspace">
-      <!-- Left: Poker Table + Action Dock -->
       <section class="table-column">
         <div id="scenario-banner" class="scenario-banner hidden"></div>
 
-        <div class="table-stage">
+        <div class="table-stage" id="table-stage">
           <div class="poker-felt">
             <div class="felt-inner-ring"></div>
-
-            <!-- Center Pot & Board -->
-            <div class="table-center">
-              <div class="center-top-row">
-                <span id="street-badge" class="street-badge">READY</span>
-                <div id="pot-display" class="pot-pill">底池 0 (0 BB)</div>
-              </div>
-
-              <div id="board-cards" class="board-cards">
-                <div class="card-slot"></div>
-                <div class="card-slot"></div>
-                <div class="card-slot"></div>
-                <div class="card-slot"></div>
-                <div class="card-slot"></div>
-              </div>
-
-              <div id="winner-banner" class="winner-banner hidden"></div>
-            </div>
-
-            <!-- Radial Seats Container -->
-            <div id="seats-layer" class="seats-layer"></div>
+            <div class="felt-logo">HOLDEMLAB</div>
           </div>
+
+          <div class="table-center">
+            <div class="center-top-row">
+              <span id="street-badge" class="street-badge">READY</span>
+              <div id="pot-display" class="pot-pill">底池 0</div>
+            </div>
+            <div id="side-pots" class="side-pots"></div>
+            <div id="board-cards" class="board-cards"></div>
+            <div id="winner-banner" class="center-result hidden"></div>
+          </div>
+
+          <div id="bets-layer" class="seats-layer"></div>
+          <div id="seats-layer" class="seats-layer"></div>
+          <div id="feedback-toast" class="feedback-toast hidden"></div>
         </div>
 
-        <!-- Bottom Action Dock -->
         <div id="action-dock" class="action-dock">
           <div id="dock-idle" class="dock-idle">
-            <button id="btn-deal-hand" class="primary-cta">
-              發下一手牌 <kbd>Space</kbd>
-            </button>
-            <button id="btn-quick-scenario" class="secondary-cta">
-              🎯 挑戰實戰情境題
-            </button>
+            <button id="btn-deal-hand" class="primary-cta">開始發牌 <kbd>Space</kbd></button>
+            <button id="btn-quick-scenario" class="secondary-cta">🎯 情境題訓練</button>
             <span id="ai-status-text" class="ai-status-text"></span>
           </div>
 
           <div id="dock-controls" class="dock-controls hidden">
+            <div id="decision-line" class="decision-line"></div>
             <div class="action-buttons-row">
-              <button id="btn-fold" class="act-btn fold">
-                棄牌 Fold <kbd>F</kbd>
-              </button>
-              <button id="btn-check-call" class="act-btn call">
-                過牌 Check <kbd>C</kbd>
-              </button>
-              <button id="btn-bet-raise" class="act-btn raise">
-                加注 Raise <kbd>R</kbd>
-              </button>
-              <button id="btn-all-in" class="act-btn allin">
-                全下 All-In
-              </button>
+              <button id="btn-fold" class="act-btn fold">棄牌<span class="act-sub">Fold <kbd>F</kbd></span></button>
+              <button id="btn-check-call" class="act-btn call">過牌<span class="act-sub">Check <kbd>C</kbd></span></button>
+              <button id="btn-bet-raise" class="act-btn raise">加注<span class="act-sub">Raise <kbd>R</kbd></span></button>
+              <button id="btn-all-in" class="act-btn allin">全下<span class="act-sub">All-In <kbd>A</kbd></span></button>
             </div>
-
             <div id="sizing-bar" class="sizing-bar">
-              <div class="preset-chips">
-                <button class="preset-btn" data-frac="0.33">1/3 池</button>
-                <button class="preset-btn" data-frac="0.5">1/2 池</button>
-                <button class="preset-btn" data-frac="0.67">2/3 池</button>
-                <button class="preset-btn" data-frac="1">滿池</button>
-                <button class="preset-btn" data-mult="2.5">2.5x</button>
-              </div>
+              <div id="preset-chips" class="preset-chips"></div>
               <div class="slider-wrap">
-                <input type="range" id="bet-slider" min="10" max="1000" step="5" value="25" />
-                <input type="number" id="bet-input" min="10" max="1000" step="5" value="25" />
+                <input type="range" id="bet-slider" min="10" max="1000" step="5" value="25" aria-label="下注金額" />
+                <input type="number" id="bet-input" min="10" max="1000" step="5" value="25" aria-label="下注金額" />
                 <span id="bet-bb-label" class="bet-bb-label">2.5 BB</span>
               </div>
             </div>
@@ -132,15 +97,13 @@
         </div>
       </section>
 
-      <!-- Right: Scientific Coach & Analytics Panel -->
       <aside class="analytics-column">
         <div class="panel-tabs" role="tablist">
-          <button class="tab-btn active" data-tab="coach">🎯 即時教練</button>
-          <button class="tab-btn" data-tab="range">🧩 13×13 範圍</button>
-          <button class="tab-btn" data-tab="hud">📊 HUD &amp; 漏洞</button>
-          <button class="tab-btn" data-tab="history">📜 復盤 &amp; AI思維</button>
+          <button class="tab-btn active" data-tab="coach">🎯 教練</button>
+          <button class="tab-btn" data-tab="range">🧩 範圍</button>
+          <button class="tab-btn" data-tab="hud">📊 HUD</button>
+          <button class="tab-btn" data-tab="history">📜 復盤</button>
         </div>
-
         <div id="tab-coach" class="tab-pane active"></div>
         <div id="tab-range" class="tab-pane"></div>
         <div id="tab-hud" class="tab-pane"></div>
@@ -149,37 +112,33 @@
     </main>
   </div>
 
-  <!-- Modal: AI Agent Harness Configuration -->
   <div id="harness-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-wide">
       <div class="modal-header">
         <div>
-          <h2>🤖 AI Agent Harness 串接中心 (OAuth CLI &amp; 策略配置)</h2>
-          <p class="modal-sub">直接複用你本機已登入的 agy / Claude Code / Codex 訂閱憑證，無須重複申請 API Key</p>
+          <h2>🤖 AI 對手設定 · Agent Harness 串接中心</h2>
+          <p class="modal-sub">直接複用你本機已登入的 agy / Claude Code / Codex 訂閱（OAuth），不需另外申請 API Key。每個座位可獨立選擇引擎與牌風。</p>
         </div>
-        <button class="modal-close" data-close-modal="harness-modal">✕</button>
+        <button class="modal-close" data-close-modal="harness-modal" aria-label="關閉">✕</button>
       </div>
       <div id="harness-modal-body" class="modal-body"></div>
     </div>
   </div>
 
-  <!-- Modal: Poker Academy & Scenarios -->
   <div id="learn-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-wide">
       <div class="modal-header">
         <div>
-          <h2>📚 德州撲克科學學院 &amp; 情境訓練題</h2>
-          <p class="modal-sub">從零建立盈利思維：起手牌位置、底池賠率數學、實戰高頻情境與真人剝削策略</p>
+          <h2>📚 撲克學院 &amp; 情境訓練題</h2>
+          <p class="modal-sub">從零建立贏家思維：位置、範圍、底池賠率、真人對手類型，以及最常虧錢的實戰情境。</p>
         </div>
-        <button class="modal-close" data-close-modal="learn-modal">✕</button>
+        <button class="modal-close" data-close-modal="learn-modal" aria-label="關閉">✕</button>
       </div>
       <div id="learn-modal-body" class="modal-body"></div>
     </div>
   </div>
 
-  <!-- Toast Notification -->
   <div id="toast" class="toast hidden"></div>
-
   <script type="module" src="/js/app.js"></script>
 </body>
 </html>

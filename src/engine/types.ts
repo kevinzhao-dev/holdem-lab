@@ -188,6 +188,8 @@ export interface HandSummary {
   winners: WinnerAward[];
   heroAudits: DecisionAudit[];
   totalEvLossBb: number;
+  /** Set when the hand was a training drill (excluded from HUD / session results) */
+  scenarioTitle?: string;
 }
 
 export interface GameConfig {

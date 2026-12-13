@@ -1,10 +1,18 @@
-import { detectDrawsAndOuts, estimateEquityMonteCarlo } from '../analytics/equity.ts';
-import { getPreflopGtoAdvice, getPreflopHandStrength } from '../analytics/ranges.ts';
-import { analyzeBoardTexture } from '../analytics/texture.ts';
-import { evaluateHand } from '../engine/evaluator.ts';
+import { analyzeDecision, classifyMadeHand, type ActionOption } from '../analytics/decisionEngine.ts';
+import { detectDrawsAndOuts } from '../analytics/equity.ts';
+import { RFI_RANGES, getPreflopGtoAdvice, getPreflopHandStrength, huTopPercent } from '../analytics/ranges.ts';
 import { getLegalActions } from '../engine/game.ts';
-import type { ActionType, GameState } from '../engine/types.ts';
-import { PERSONAS } from './personas.ts';
+import type { ActionType, GameState, PersonaId, Position } from '../engine/types.ts';
+import { PERSONAS, type PersonaProfile } from './personas.ts';
+
+const TIGHTER_POSITION: Record<Position, Position> = {
+  BTN: 'CO',
+  CO: 'HJ',
+  HJ: 'UTG',
+  UTG: 'UTG',
+  SB: 'CO',
+  BB: 'BB',
+};
 
 export interface BotDecision {
   action: ActionType;
@@ -24,10 +32,6 @@ export function decideWithGtoBot(state: GameState, seatIndex: number): BotDecisi
   const bb = Math.max(1, state.config.bigBlind);
   const roll = Math.random();
 
-  const activeOpps = Math.max(
-    1,
-    state.seats.filter((s) => s.seatIndex !== seatIndex && !s.sittingOut && !s.folded).length,
-  );
   const isHeadsUp = state.seats.filter((s) => !s.sittingOut).length === 2;
 
   const clampTarget = (desired: number): number =>
@@ -36,6 +40,9 @@ export function decideWithGtoBot(state: GameState, seatIndex: number): BotDecisi
   // ==================== PREFLOP ====================
   if (state.street === 'preflop') {
     const strength = getPreflopHandStrength(seat.holeCards[0], seat.holeCards[1]);
+    const opener = state.actions.find(
+      (a) => a.street === 'preflop' && (a.type === 'raise' || a.type === 'all-in' || a.type === 'bet'),
+    )?.position;
     const gto = getPreflopGtoAdvice(
       seat.holeCards[0],
       seat.holeCards[1],
@@ -43,7 +50,29 @@ export function decideWithGtoBot(state: GameState, seatIndex: number): BotDecisi
       state.streetRaiseCount,
       legal.toCall,
       isHeadsUp,
+      opener,
     );
+
+    // Short-stack push/fold (SNG late stages): stacks <= 12BB shove or fold
+    const stackBb = (seat.chips + seat.streetBet) / bb;
+    if (stackBb <= 12) {
+      const pushScore = 58 - stackBb * 1.6 - persona.preflopLooseness * 0.6 + (state.streetRaiseCount >= 2 ? 12 : 0);
+      if (strength.score >= pushScore && (legal.canRaise || legal.canCall)) {
+        return {
+          action: 'all-in',
+          amount: legal.maxBetOrRaiseTo,
+          reasoning: `[${persona.shortTag}] 只剩 ${stackBb.toFixed(1)} BB，進入 Push/Fold 階段：${strength.notation} 夠強，直接全下搶盲注與棄牌率。`,
+          tableTalk: roll < 0.3 ? '全下。' : undefined,
+        };
+      }
+      if (legal.canCheck) {
+        return { action: 'check', reasoning: `[${persona.shortTag}] 短碼 ${stackBb.toFixed(1)} BB，免費看牌。` };
+      }
+      return {
+        action: 'fold',
+        reasoning: `[${persona.shortTag}] 只剩 ${stackBb.toFixed(1)} BB，${strength.notation} 不在全下範圍內，等待更好的機會。`,
+      };
+    }
 
     const adjustedScore = strength.score + persona.preflopLooseness * 0.85;
 
@@ -66,10 +95,32 @@ export function decideWithGtoBot(state: GameState, seatIndex: number): BotDecisi
       }
 
       // Standard open spot
+      const late = seat.position === 'BTN' || seat.position === 'CO' || seat.position === 'SB';
+      const n = strength.notation;
+      let inPersonaRange: boolean;
+      if (isHeadsUp) {
+        // Heads-up: the button opens ~80% (GTO); tighter personas open a smaller top slice
+        const pct = persona.id === 'nit-rock' ? 40 : persona.preflopLooseness < 0 ? 62 : 80;
+        inPersonaRange = pct >= 80 ? gto.inRfiRange : huTopPercent(pct).has(n);
+      } else if (persona.id === 'nit-rock') {
+        inPersonaRange = RFI_RANGES.UTG.has(n) && !['66', '77', 'A4s', 'A5s', '87s', '76s', 'T9s', '98s'].includes(n);
+      } else if (persona.preflopLooseness < 0) {
+        inPersonaRange = RFI_RANGES[TIGHTER_POSITION[seat.position]].has(n) || (late && gto.inRfiRange && roll < 0.4);
+      } else {
+        inPersonaRange = gto.inRfiRange;
+      }
       const wantsOpen =
-        gto.inRfiRange ||
-        adjustedScore >= (seat.position === 'BTN' || seat.position === 'CO' ? 48 : 64) ||
+        inPersonaRange ||
+        (persona.preflopLooseness > 0 && adjustedScore >= (late ? 46 : 60)) ||
         (roll < persona.bluffFrequency * 0.35 && (seat.position === 'BTN' || seat.position === 'SB'));
+
+      // Calling stations limp a wide range of "pretty" hands
+      if (persona.id === 'calling-station' && legal.canCall && strength.score < 70 && adjustedScore >= 38 && roll < 0.8) {
+        return {
+          action: 'call',
+          reasoning: `[${persona.shortTag}] 拿到可玩牌 ${strength.notation}，選擇平跟便宜看翻牌。`,
+        };
+      }
 
       if (wantsOpen) {
         // Calling stations sometimes limp
@@ -80,7 +131,8 @@ export function decideWithGtoBot(state: GameState, seatIndex: number): BotDecisi
           };
         }
         if (legal.canRaise) {
-          const mult = seat.position === 'SB' ? 3.0 : isHeadsUp ? 2.5 : 2.5;
+          const limpers = state.actions.filter((a) => a.street === 'preflop' && a.type === 'call').length;
+          const mult = (seat.position === 'SB' ? 3.0 : 2.5) + limpers;
           const target = clampTarget(bb * mult);
           return {
             action: 'raise',
@@ -124,9 +176,9 @@ export function decideWithGtoBot(state: GameState, seatIndex: number): BotDecisi
       };
     }
 
+    const nitFilter = persona.id !== 'nit-rock' || RFI_RANGES.UTG.has(strength.notation);
     const canDefendCall =
-      gto.recommendedAction === 'call' ||
-      gto.recommendedAction === 'raise' ||
+      ((gto.recommendedAction === 'call' || gto.recommendedAction === 'raise') && nitFilter) ||
       (adjustedScore >= (facing3Bet ? 68 : 48) && potOddsPct <= 36 + persona.callDownStickiness);
 
     if (canDefendCall && legal.canCall) {
@@ -150,113 +202,94 @@ export function decideWithGtoBot(state: GameState, seatIndex: number): BotDecisi
   }
 
   // ==================== POSTFLOP ====================
-  const eq = estimateEquityMonteCarlo(seat.holeCards, state.board, activeOpps, 450);
-  const evalNow = evaluateHand([...seat.holeCards, ...state.board]);
+  return decidePostflopByEV(state, seatIndex, persona);
+}
+
+interface PersonaStyle {
+  /** Bias added to an option's EV, as a fraction of the pot */
+  bias: Partial<Record<'fold' | 'check' | 'call' | 'value' | 'bluff' | 'raise' | 'all-in', number>>;
+  /** Gumbel noise temperature as a fraction of the pot (randomizes close spots) */
+  temperature: number;
+}
+
+const PERSONA_STYLE: Record<PersonaId, PersonaStyle> = {
+  'gto-pro': { bias: {}, temperature: 0.03 },
+  'tag-reg': { bias: { value: 0.04, bluff: -0.04, fold: 0.01 }, temperature: 0.05 },
+  'lag-crusher': { bias: { value: 0.05, bluff: 0.07, raise: 0.04, fold: -0.03 }, temperature: 0.08 },
+  'calling-station': { bias: { call: 0.16, check: 0.05, value: -0.04, bluff: -0.1, raise: -0.08, fold: -0.12 }, temperature: 0.1 },
+  'nit-rock': { bias: { fold: 0.09, call: -0.03, bluff: -0.12, raise: -0.04, value: 0.02 }, temperature: 0.05 },
+  maniac: { bias: { value: 0.08, bluff: 0.14, raise: 0.08, 'all-in': 0.05, fold: -0.07, check: -0.05 }, temperature: 0.13 },
+};
+
+function gumbel(): number {
+  const u = Math.min(1 - 1e-9, Math.max(1e-9, Math.random()));
+  return -Math.log(-Math.log(u));
+}
+
+/**
+ * Postflop: price every candidate action with the shared EV engine (equity vs inferred ranges +
+ * MDF fold-equity model), then apply the persona's stylistic biases and a little noise so that
+ * close spots are mixed like a real player instead of being perfectly predictable.
+ */
+function decidePostflopByEV(state: GameState, seatIndex: number, persona: PersonaProfile): BotDecision {
+  const seat = state.seats[seatIndex];
+  const legal = getLegalActions(state, seatIndex);
+  const bb = Math.max(1, state.config.bigBlind);
+  const analysis = analyzeDecision(state, seatIndex, { iterations: 520 });
+  if (!analysis) {
+    return { action: legal.canCheck ? 'check' : 'fold', reasoning: `[${persona.shortTag}] 無法估算，保守處理。` };
+  }
+
+  const style = PERSONA_STYLE[persona.id] ?? PERSONA_STYLE['gto-pro'];
+  const potBb = Math.max(1, state.pot / bb);
+  const scored = analysis.options.map((o) => {
+    let key: keyof PersonaStyle['bias'] = 'fold';
+    if (o.action === 'check' || o.action === 'call' || o.action === 'fold') key = o.action;
+    else if (o.action === 'all-in') key = 'all-in';
+    else if (o.action === 'raise') key = 'raise';
+    else key = (o.eqWhenCalledPct ?? 0) >= 50 ? 'value' : 'bluff';
+    let bias = (style.bias[key] ?? 0) * potBb;
+    if (o.action === 'raise') bias += ((o.eqWhenCalledPct ?? 0) >= 50 ? style.bias.value ?? 0 : style.bias.bluff ?? 0) * potBb;
+    const score = o.evBb + bias + gumbel() * style.temperature * potBb;
+    return { o, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  const choice: ActionOption = scored[0].o;
+
+  const made = classifyMadeHand(seat.holeCards, state.board);
   const outs = detectDrawsAndOuts(seat.holeCards, state.board);
-  const texture = analyzeBoardTexture(state.board);
+  const eqPct = analysis.equity.equityPct;
+  const tag = `[${persona.shortTag}]`;
+  const potOdds = legal.toCall > 0 ? ((legal.toCall / (state.pot + legal.toCall)) * 100).toFixed(1) : '0';
+  const villain = analysis.villains[0];
+  const vTxt = villain ? `對手 ${villain.position} 行動線「${villain.lineZh}」` : '對手範圍';
 
-  const potOddsPct =
-    legal.toCall > 0 ? (legal.toCall / (state.pot + legal.toCall)) * 100 : 0;
-  const effectiveEq = eq.equityPct + persona.callDownStickiness * 0.6;
-  const hasStrongDraw = outs.estimatedOuts >= 8 && state.street !== 'river';
-
-  // Case A: Checked to us (can Check or Bet)
-  if (legal.toCall === 0) {
-    // 1. Value bet strong hands
-    if (eq.equityPct >= 62 || evalNow.category >= 2) {
-      // Occasional slowplay trap with monsters on dry boards
-      if (evalNow.category >= 3 && texture?.wetness === 'dry' && roll < 0.22 && state.street !== 'river') {
-        return {
-          action: 'check',
-          reasoning: `[${persona.shortTag}] 乾燥牌面擊中超強牌（${evalNow.descriptionZh}），慢打過牌誘敵下注。`,
-        };
-      }
-      if (legal.canBet) {
-        const baseFrac =
-          state.street === 'river'
-            ? 0.72
-            : texture?.wetness === 'wet'
-              ? 0.68
-              : texture?.wetness === 'dry'
-                ? 0.35
-                : 0.52;
-        const sizing = clampTarget(state.pot * baseFrac * (0.9 + roll * 0.25) * Math.min(1.25, persona.aggression));
-        return {
-          action: sizing >= legal.maxBetOrRaiseTo ? 'all-in' : 'bet',
-          amount: sizing,
-          reasoning: `[${persona.shortTag}] 持有${evalNow.descriptionZh}（勝率 ${eq.equityPct}%），在${texture?.wetnessLabelZh ?? '此牌面'}主動價值下注。`,
-        };
-      }
+  let reasoning: string;
+  let tableTalk: string | undefined;
+  switch (choice.action) {
+    case 'fold':
+      reasoning = `${tag} ${made.labelZh}，${vTxt}很強，勝率 ${eqPct}% 低於所需 ${potOdds}%，棄牌。`;
+      break;
+    case 'check':
+      reasoning = `${tag} ${made.labelZh}（勝率 ${eqPct}%），下注只會被更強的牌跟注，過牌控池。`;
+      break;
+    case 'call':
+      reasoning = `${tag} ${made.labelZh}${outs.estimatedOuts ? ` + ${outs.estimatedOuts} outs` : ''}，對${vTxt}勝率 ${eqPct}% ≥ 保本 ${potOdds}%，跟注。`;
+      break;
+    default: {
+      const value = (choice.eqWhenCalledPct ?? 0) >= 50;
+      reasoning = value
+        ? `${tag} ${made.labelZh}，被跟注時勝率仍有 ${choice.eqWhenCalledPct}%，${choice.labelZh} 拿價值。`
+        : `${tag} ${made.labelZh}${outs.estimatedOuts ? `（${outs.estimatedOuts} outs）` : ''}，預估對手棄牌 ${choice.foldEqPct}%，${choice.labelZh} 施壓。`;
+      if (choice.action === 'all-in' && Math.random() < 0.5) tableTalk = '我全下，你敢跟嗎？';
+      else if (!value && persona.id === 'maniac' && Math.random() < 0.3) tableTalk = '這池我要定了。';
     }
-
-    // 2. Semi-bluff strong draws
-    if (hasStrongDraw && legal.canBet && roll < 0.55 * persona.aggression) {
-      const sizing = clampTarget(state.pot * 0.58);
-      return {
-        action: 'bet',
-        amount: sizing,
-        reasoning: `[${persona.shortTag}] 擁有 ${outs.estimatedOuts} Outs 強聽牌，發動半詐唬 (Semi-Bluff) 兼顧棄牌率與成牌權益。`,
-      };
-    }
-
-    // 3. Pure C-bet / Positional bluff
-    if (legal.canBet && roll < persona.bluffFrequency * (texture?.wetness === 'dry' ? 1.25 : 0.85)) {
-      const frac = state.street === 'river' ? 0.75 : 0.36;
-      const sizing = clampTarget(state.pot * frac);
-      return {
-        action: 'bet',
-        amount: sizing,
-        reasoning: `[${persona.shortTag}] 利用牌面結構與範圍優勢發動${state.street === 'river' ? '極化河牌詐唬' : '小尺度持續下注 (C-Bet)'}。`,
-      };
-    }
-
-    return {
-      action: 'check',
-      reasoning: `[${persona.shortTag}] 目前為${evalNow.descriptionZh}（勝率 ${eq.equityPct}%），過牌控池維持範圍平衡。`,
-    };
-  }
-
-  // Case B: Facing a bet / raise
-  // 1. Value raise with monsters or semi-bluff raise with combo draws
-  if (
-    legal.canRaise &&
-    (eq.equityPct >= 76 ||
-      (evalNow.category >= 3 && roll < 0.7) ||
-      (hasStrongDraw && roll < 0.25 * persona.aggression))
-  ) {
-    const raiseTarget = clampTarget(state.currentBet * 2.7 + state.pot * 0.25);
-    const isShove = raiseTarget >= legal.maxBetOrRaiseTo * 0.85;
-    return {
-      action: isShove ? 'all-in' : 'raise',
-      amount: isShove ? legal.maxBetOrRaiseTo : raiseTarget,
-      reasoning:
-        eq.equityPct >= 70
-          ? `[${persona.shortTag}] 強牌${evalNow.descriptionZh}（勝率 ${eq.equityPct}%），反加建立大底池榨取價值。`
-          : `[${persona.shortTag}] 持 ${outs.estimatedOuts} Outs 聽牌反加半詐唬，把對手置於困難處境。`,
-    };
-  }
-
-  // 2. Call when Equity + Implied Odds beats Pot Odds
-  const impliedBonus = hasStrongDraw ? 7 : outs.estimatedOuts >= 4 && state.street !== 'river' ? 3 : 0;
-  if (legal.canCall && effectiveEq + impliedBonus >= potOddsPct) {
-    return {
-      action: 'call',
-      reasoning: `[${persona.shortTag}] 底池賠率需 ${potOddsPct.toFixed(1)}%，估算勝率 ${eq.equityPct}%${hasStrongDraw ? `（含 ${outs.estimatedOuts} Outs 隱含賠率）` : ''}，執行正 EV 跟注。`,
-    };
-  }
-
-  // 3. Occasional bluff-raise on turn/river for LAG/Maniac
-  if (legal.canRaise && roll < persona.bluffFrequency * 0.18 && state.street !== 'flop') {
-    const raiseTarget = clampTarget(state.currentBet * 2.5);
-    return {
-      action: 'raise',
-      amount: raiseTarget,
-      reasoning: `[${persona.shortTag}] 針對對手封頂範圍發動高壓反加詐唬。`,
-    };
   }
 
   return {
-    action: 'fold',
-    reasoning: `[${persona.shortTag}] 底池賠率需 ${potOddsPct.toFixed(1)}%，目前${evalNow.descriptionZh}勝率僅 ${eq.equityPct}%，紀律棄牌。`,
+    action: choice.action,
+    amount: choice.amount,
+    reasoning,
+    tableTalk,
   };
 }

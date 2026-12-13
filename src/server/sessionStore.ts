@@ -18,13 +18,36 @@ import {
 } from '../engine/game.ts';
 import type {
   ActionType,
+  DecisionAudit,
   GameMode,
   GameState,
   HandSummary,
   HarnessProvider,
   PersonaId,
   PlayerSeat,
+  SeatHUDStats,
 } from '../engine/types.ts';
+
+interface ScenarioBackup {
+  chips: number[];
+  hud: SeatHUDStats[];
+  sittingOut: boolean[];
+  dealerSeatIndex: number;
+  handNumber: number;
+  blindLevel: number;
+  smallBlind: number;
+  bigBlind: number;
+  ante: number;
+}
+
+export interface TournamentStatus {
+  over: boolean;
+  heroPlace: number | null;
+  playersLeft: number;
+  totalPlayers: number;
+  eliminations: Array<{ seatIndex: number; name: string; place: number; handNumber: number }>;
+  winnerName: string | null;
+}
 
 export interface PublicSeatView {
   seatIndex: number;
@@ -35,6 +58,8 @@ export interface PublicSeatView {
   chips: number;
   holeCards: PlayerSeat['holeCards']; // Masked for non-human seats while hand is active
   cardsHidden: boolean;
+  /** True when this seat's cards were shown at showdown (vs. revealed post-hand for study) */
+  shownAtShowdown: boolean;
   position: PlayerSeat['position'];
   folded: boolean;
   allIn: boolean;
@@ -68,6 +93,7 @@ export interface ClientGameView {
   currentHandAudits: GameState['currentHandAudits'];
   activeScenarioId?: string;
   activeScenarioTitle?: string;
+  tournament: TournamentStatus | null;
   legalActions: ReturnType<typeof getLegalActions>;
   coachSnapshot: LiveCoachSnapshot | null;
   heroLeaks: LeakDiagnostic[];
@@ -86,6 +112,8 @@ export class GameSessionManager {
   state: GameState;
   handHistory: HandSummary[] = [];
   aiBusy = false;
+  private scenarioBackup: ScenarioBackup | null = null;
+  private eliminations: TournamentStatus['eliminations'] = [];
 
   constructor(mode: GameMode = 'cash-6max') {
     this.state = createInitialGameState(mode);
@@ -102,11 +130,72 @@ export class GameSessionManager {
     this.state.config.coachMode = prevCoach;
     this.handHistory = [];
     this.aiBusy = false;
+    this.scenarioBackup = null;
+    this.eliminations = [];
   }
 
   dealNextHand(): void {
     this.aiBusy = false;
+    this.restoreScenarioBackup();
+    const t = this.getTournamentStatus();
+    if (t?.over) {
+      throw new Error('本場 SNG 已結束，請點「↻ 重開牌桌」開始新的一場。');
+    }
     startNewHand(this.state);
+  }
+
+  /** Restores real stacks / HUD / button after a training drill so drills never affect the session. */
+  private restoreScenarioBackup(): void {
+    const b = this.scenarioBackup;
+    if (!b) return;
+    this.state.seats.forEach((seat, i) => {
+      seat.chips = b.chips[i];
+      seat.hud = b.hud[i];
+      seat.sittingOut = b.sittingOut[i];
+    });
+    this.state.dealerSeatIndex = b.dealerSeatIndex;
+    this.state.handNumber = b.handNumber;
+    this.state.blindLevel = b.blindLevel;
+    this.state.config.smallBlind = b.smallBlind;
+    this.state.config.bigBlind = b.bigBlind;
+    this.state.config.ante = b.ante;
+    this.scenarioBackup = null;
+  }
+
+  private recordHandEnd(handSummary: HandSummary): void {
+    this.handHistory.unshift(handSummary);
+    if (this.handHistory.length > 50) this.handHistory.pop();
+    if (handSummary.scenarioTitle || this.state.config.mode !== 'sng-6max') return;
+    // Track SNG eliminations (bigger starting stack this hand = better place on same-hand busts)
+    const busted = this.state.seats
+      .filter((s) => s.chips <= 0 && !this.eliminations.some((e) => e.seatIndex === s.seatIndex))
+      .sort((a, b) => a.totalCommitted - b.totalCommitted);
+    for (const s of busted) {
+      this.eliminations.push({ seatIndex: s.seatIndex, name: s.name, place: 0, handNumber: handSummary.handNumber });
+    }
+    // Recompute places cleanly: last eliminated = best place
+    const total = this.state.seats.length;
+    this.eliminations.forEach((e, i) => {
+      e.place = total - i;
+    });
+  }
+
+  getTournamentStatus(): TournamentStatus | null {
+    if (this.state.config.mode !== 'sng-6max') return null;
+    const total = this.state.seats.length;
+    const alive = this.state.seats.filter((s) => s.chips > 0);
+    const heroIdx = this.getHeroSeatIndex();
+    const heroOut = this.eliminations.find((e) => e.seatIndex === heroIdx);
+    const winner = alive.length === 1 ? alive[0] : null;
+    const over = !this.state.handActive && (Boolean(heroOut) || alive.length <= 1);
+    return {
+      over,
+      heroPlace: heroOut ? heroOut.place : winner?.seatIndex === heroIdx ? 1 : null,
+      playersLeft: alive.length,
+      totalPlayers: total,
+      eliminations: [...this.eliminations],
+      winnerName: winner ? winner.name : null,
+    };
   }
 
   loadScenario(scenarioId: string): void {
@@ -119,6 +208,18 @@ export class GameSessionManager {
       this.resetGame('cash-6max');
     }
     this.aiBusy = false;
+    this.restoreScenarioBackup();
+    this.scenarioBackup = {
+      chips: this.state.seats.map((x) => x.chips),
+      hud: this.state.seats.map((x) => ({ ...x.hud })),
+      sittingOut: this.state.seats.map((x) => x.sittingOut),
+      dealerSeatIndex: this.state.dealerSeatIndex,
+      handNumber: this.state.handNumber,
+      blindLevel: this.state.blindLevel,
+      smallBlind: this.state.config.smallBlind,
+      bigBlind: this.state.config.bigBlind,
+      ante: this.state.config.ante,
+    };
     startScenarioHand(this.state, found.setup);
   }
 
@@ -152,7 +253,10 @@ export class GameSessionManager {
     if (patch.effort) seat.aiConfig.effort = patch.effort;
   }
 
-  applyHeroAction(actionType: ActionType, amount?: number): { handSummary?: HandSummary } {
+  applyHeroAction(
+    actionType: ActionType,
+    amount?: number,
+  ): { handSummary?: HandSummary; audit?: DecisionAudit } {
     const heroIdx = this.getHeroSeatIndex();
     if (!this.state.handActive || this.state.actingSeatIndex !== heroIdx) {
       throw new Error('目前尚未輪到你行動');
@@ -165,11 +269,8 @@ export class GameSessionManager {
     }
 
     const { handSummary } = applyAction(this.state, heroIdx, actionType, amount);
-    if (handSummary) {
-      this.handHistory.unshift(handSummary);
-      if (this.handHistory.length > 50) this.handHistory.pop();
-    }
-    return { handSummary };
+    if (handSummary) this.recordHandEnd(handSummary);
+    return { handSummary, audit: audit ?? undefined };
   }
 
   /**
@@ -194,10 +295,7 @@ export class GameSessionManager {
         tableTalk: decision.tableTalk,
         fallbackUsed: decision.fallbackUsed,
       });
-      if (handSummary) {
-        this.handHistory.unshift(handSummary);
-        if (this.handHistory.length > 50) this.handHistory.pop();
-      }
+      if (handSummary) this.recordHandEnd(handSummary);
       return { acted: true, handSummary };
     } finally {
       this.aiBusy = false;
@@ -249,10 +347,28 @@ export class GameSessionManager {
         };
 
     // Only compute live coach snapshot when hand is active and Hero has cards
+    // Full-precision analysis on Hero's decision points; a lighter one while opponents act.
     const coachSnapshot =
       handActive && hero.holeCards.length === 2 && !hero.folded
-        ? computeLiveCoachSnapshot(this.state, heroIdx, 800)
+        ? computeLiveCoachSnapshot(this.state, heroIdx, isHeroTurn ? 1000 : 350)
         : null;
+
+    const showdownSeats = new Set(
+      !handActive && this.state.street === 'showdown'
+        ? this.state.seats.filter((s) => !s.folded && !s.sittingOut).map((s) => s.seatIndex)
+        : [],
+    );
+    // Only show side pots when someone is actually all-in (otherwise it is just "the pot")
+    const anyAllIn = this.state.seats.some((s) => s.allIn && !s.folded && !s.sittingOut);
+    const displayPots =
+      handActive && !anyAllIn && this.state.pot > 0
+        ? [
+            {
+              amount: this.state.pot,
+              eligibleSeats: this.state.seats.filter((s) => !s.folded && !s.sittingOut).map((s) => s.seatIndex),
+            },
+          ]
+        : this.state.pots;
 
     const seatsView: PublicSeatView[] = this.state.seats.map((s) => {
       const revealCards = s.isHuman || !handActive;
@@ -265,6 +381,7 @@ export class GameSessionManager {
         chips: s.chips,
         holeCards: revealCards ? s.holeCards : [],
         cardsHidden: !revealCards && s.holeCards.length === 2 && !s.folded,
+        shownAtShowdown: showdownSeats.has(s.seatIndex),
         position: s.position,
         folded: s.folded,
         allIn: s.allIn,
@@ -318,7 +435,7 @@ export class GameSessionManager {
       isAiTurn,
       board: this.state.board,
       pot: this.state.pot,
-      pots: this.state.pots,
+      pots: displayPots,
       currentBet: this.state.currentBet,
       seats: seatsView,
       actions: sanitizedActions,
@@ -326,6 +443,7 @@ export class GameSessionManager {
       currentHandAudits: this.state.currentHandAudits,
       activeScenarioId: this.state.activeScenarioId,
       activeScenarioTitle: this.state.activeScenarioTitle,
+      tournament: this.getTournamentStatus(),
       legalActions,
       coachSnapshot,
       heroLeaks: diagnoseHeroLeaks(hero.hud),

@@ -6,15 +6,19 @@ import type {
   GameState,
   HandEvalResult,
   PlayerSeat,
+  Position,
   SeatHUDStats,
 } from '../engine/types.ts';
-import { detectDrawsAndOuts, estimateEquityMonteCarlo, type EquityResult, type OutsAnalysis } from './equity.ts';
 import {
-  buildRangeMatrix,
-  getPreflopGtoAdvice,
-  getPreflopHandStrength,
-  type RangeCell,
-} from './ranges.ts';
+  analyzeDecision,
+  classifyMadeHand,
+  type ActionOption,
+  type DecisionAnalysis,
+  type MadeHandClass,
+  type VillainSummary,
+} from './decisionEngine.ts';
+import { detectDrawsAndOuts, estimateEquityMonteCarlo, type OutsAnalysis } from './equity.ts';
+import { buildRangeMatrix, getPreflopGtoAdvice, getPreflopHandStrength, type RangeCell } from './ranges.ts';
 import { analyzeBoardTexture, type BoardTextureAnalysis } from './texture.ts';
 
 export interface LiveCoachSnapshot {
@@ -27,7 +31,11 @@ export interface LiveCoachSnapshot {
     tierLabelZh: string;
   } | null;
   currentHandEval: HandEvalResult | null;
-  equity: EquityResult;
+  madeHand: MadeHandClass | null;
+  /** Equity versus the opponents' ESTIMATED RANGES (public-information inference) */
+  equity: { equityPct: number; winPct: number; tiePct: number; iterations: number; opponents: number };
+  /** Equity versus random hands — shown only as a teaching contrast */
+  equityVsRandomPct: number;
   outs: OutsAnalysis;
   boardTexture: BoardTextureAnalysis | null;
   potOddsPct: number;
@@ -37,9 +45,18 @@ export interface LiveCoachSnapshot {
   evFoldBb: number;
   recommendedAction: ActionType;
   recommendedSizing?: number;
+  /** 'clear' = one action is clearly best, 'close' = small edge, 'mixed' = several actions ≈ equal EV */
+  verdict: 'clear' | 'close' | 'mixed';
   confidencePct: number;
+  mixedActions: ActionType[];
   summaryZh: string;
+  /** Step-by-step reasoning bullets for learners */
+  whyZh: string[];
   conceptTags: string[];
+  options: ActionOption[];
+  villains: VillainSummary[];
+  primaryVillain: DecisionAnalysis['primaryVillain'];
+  inPosition: boolean;
   rangeMatrix: {
     position: PlayerSeat['position'];
     cells: RangeCell[];
@@ -47,8 +64,44 @@ export interface LiveCoachSnapshot {
   };
 }
 
+const snapshotCache = new Map<string, LiveCoachSnapshot>();
+
+function snapshotKey(state: GameState, heroSeatIndex: number): string {
+  return [
+    state.sessionId,
+    state.handNumber,
+    state.activeScenarioId ?? '',
+    state.street,
+    state.board.length,
+    state.actions.length,
+    state.actingSeatIndex ?? 'x',
+    heroSeatIndex,
+  ].join('|');
+}
+
+const ACTION_ZH: Record<ActionType, string> = {
+  fold: '棄牌',
+  check: '過牌',
+  call: '跟注',
+  bet: '下注',
+  raise: '加注',
+  'all-in': '全下',
+};
+
+export function actionZh(a: ActionType): string {
+  return ACTION_ZH[a] ?? a;
+}
+
+function preflopOpener(state: GameState): Position | undefined {
+  const firstRaise = state.actions.find(
+    (a) => a.street === 'preflop' && (a.type === 'raise' || a.type === 'all-in' || a.type === 'bet'),
+  );
+  return firstRaise?.position;
+}
+
 /**
- * Computes comprehensive scientific poker analytics & GTO recommendation for the human Hero.
+ * Computes comprehensive scientific poker analytics & recommendation for the human Hero.
+ * Results are cached per decision point, because the UI polls state frequently.
  */
 export function computeLiveCoachSnapshot(
   state: GameState,
@@ -58,59 +111,65 @@ export function computeLiveCoachSnapshot(
   const hero = state.seats[heroSeatIndex];
   if (!hero || hero.holeCards.length < 2) return null;
 
+  const key = snapshotKey(state, heroSeatIndex);
+  const cached = snapshotCache.get(key);
+  if (cached) return cached;
+
   const legal = getLegalActions(state, heroSeatIndex);
-  const activeOpps = Math.max(
-    1,
-    state.seats.filter((s) => s.seatIndex !== heroSeatIndex && !s.sittingOut && !s.folded).length,
-  );
+  const bb = Math.max(1, state.config.bigBlind);
+  const isHeroTurn = state.actingSeatIndex === heroSeatIndex && state.handActive;
 
   const startingHand = getPreflopHandStrength(hero.holeCards[0], hero.holeCards[1]);
-  const currentHandEval =
-    state.board.length >= 3 ? evaluateHand([...hero.holeCards, ...state.board]) : null;
-  const equity = estimateEquityMonteCarlo(hero.holeCards, state.board, activeOpps, mcIterations);
+  const currentHandEval = state.board.length >= 3 ? evaluateHand([...hero.holeCards, ...state.board]) : null;
+  const madeHand = state.board.length >= 3 ? classifyMadeHand(hero.holeCards, state.board) : null;
   const outs = detectDrawsAndOuts(hero.holeCards, state.board);
   const boardTexture = analyzeBoardTexture(state.board);
 
-  const bb = Math.max(1, state.config.bigBlind);
+  const analysis = analyzeDecision(state, heroSeatIndex, { iterations: mcIterations });
+  const liveOpps = state.seats.filter((s) => s.seatIndex !== heroSeatIndex && !s.sittingOut && !s.folded).length;
+  const equityVsRandomPct = estimateEquityMonteCarlo(hero.holeCards, state.board, Math.max(1, liveOpps), 400).equityPct;
+  const equity = analysis?.equity ?? {
+    equityPct: equityVsRandomPct,
+    winPct: 0,
+    tiePct: 0,
+    iterations: 400,
+    opponents: Math.max(1, liveOpps),
+  };
+  const eq = equity.equityPct / 100;
+
   const effectiveStack = Math.min(
     hero.chips,
     Math.max(
       1,
-      ...state.seats
-        .filter((s) => s.seatIndex !== heroSeatIndex && !s.sittingOut && !s.folded)
-        .map((s) => s.chips),
+      ...state.seats.filter((s) => s.seatIndex !== heroSeatIndex && !s.sittingOut && !s.folded).map((s) => s.chips),
     ),
   );
   const spr = state.pot > 0 ? Number((effectiveStack / state.pot).toFixed(2)) : 0;
-
   const toCall = legal.toCall;
-  const potOddsPct =
-    toCall > 0 ? Number(((toCall / (state.pot + toCall)) * 100).toFixed(1)) : 0;
+  const potOddsPct = toCall > 0 ? Number(((toCall / (state.pot + toCall)) * 100).toFixed(1)) : 0;
+  const potBeforeBet = Math.max(1, state.pot - toCall);
+  const mdfPct = toCall > 0 ? Number(((potBeforeBet / (potBeforeBet + toCall)) * 100).toFixed(1)) : 100;
+  // Correct direct EV of calling: win the current pot (incl. villain's bet), lose the call.
+  const evCallBb = toCall > 0 ? Number(((eq * (state.pot + toCall) - toCall) / bb).toFixed(2)) : 0;
 
-  // Minimum Defense Frequency = Pot_before_bet / (Pot_before_bet + Bet)
-  const potBeforeOpponentBet = Math.max(1, state.pot - toCall);
-  const mdfPct =
-    toCall > 0
-      ? Number(((potBeforeOpponentBet / (potBeforeOpponentBet + toCall)) * 100).toFixed(1))
-      : 100;
-
-  // Direct Pot-Odds EV of calling (in BB): Eq * (Pot + Call) - (1 - Eq) * Call
-  const eq = equity.equityPct / 100;
-  const evCallChips = toCall > 0 ? eq * (state.pot + toCall) - (1 - eq) * toCall : eq * state.pot;
-  const evCallBb = Number((evCallChips / bb).toFixed(2));
-  const evFoldBb = 0;
-
-  const rangeMatrix = buildRangeMatrix(hero.position, Math.max(1, state.streetRaiseCount));
+  const isHeadsUp = state.seats.filter((s) => !s.sittingOut).length === 2;
+  const rangeMatrix = buildRangeMatrix(
+    isHeadsUp ? (hero.position === 'BTN' || hero.position === 'SB' ? 'BTN' : 'BB') : hero.position,
+    Math.max(1, state.streetRaiseCount),
+    isHeadsUp,
+  );
   const conceptTags: string[] = [];
+  const whyZh: string[] = [];
+  const options = analysis?.options ?? [];
 
   let recommendedAction: ActionType = legal.canCheck ? 'check' : 'fold';
   let recommendedSizing: number | undefined;
-  let confidencePct = 78;
+  let verdict: LiveCoachSnapshot['verdict'] = 'clear';
+  let mixedActions: ActionType[] = analysis?.mixedActions ?? [];
   let summaryZh = '';
 
-  const isHeadsUp = state.seats.filter((s) => !s.sittingOut).length === 2;
-
   if (state.street === 'preflop') {
+    const opener = preflopOpener(state);
     const pre = getPreflopGtoAdvice(
       hero.holeCards[0],
       hero.holeCards[1],
@@ -118,95 +177,106 @@ export function computeLiveCoachSnapshot(
       state.streetRaiseCount,
       toCall,
       isHeadsUp,
+      opener,
     );
-    conceptTags.push('翻前範圍 (Preflop Range)', `位置: ${hero.position}`);
-    if (state.streetRaiseCount >= 2) conceptTags.push('3-Bet / 防守策略');
+    conceptTags.push('翻前範圍 (Preflop Range)', `位置 ${hero.position}`);
+    if (state.streetRaiseCount === 2) conceptTags.push(`面對 ${opener ?? ''} 開池`);
+    if (state.streetRaiseCount >= 3) conceptTags.push('面對 3-Bet+');
 
+    const aggressiveOpt = options.find((o) => o.action === 'raise' || o.action === 'bet' || o.action === 'all-in');
     if (pre.recommendedAction === 'raise' && (legal.canRaise || legal.canBet)) {
       recommendedAction = legal.canRaise ? 'raise' : 'bet';
-      const target =
-        state.streetRaiseCount <= 1
-          ? Math.round(bb * (hero.position === 'SB' ? 3 : 2.5))
-          : Math.round(state.currentBet * 3);
-      recommendedSizing = Math.max(
-        legal.minBetOrRaiseTo,
-        Math.min(legal.maxBetOrRaiseTo, target),
-      );
-      confidencePct = 86;
+      recommendedSizing = aggressiveOpt?.amount ?? legal.minBetOrRaiseTo;
+      if (recommendedSizing >= legal.maxBetOrRaiseTo) recommendedAction = 'all-in';
     } else if (pre.recommendedAction === 'call' && legal.canCall) {
       recommendedAction = 'call';
-      confidencePct = 80;
     } else if (pre.recommendedAction === 'check' && legal.canCheck) {
       recommendedAction = 'check';
-      confidencePct = 84;
     } else {
       recommendedAction = legal.canCheck ? 'check' : 'fold';
-      confidencePct = 85;
     }
+    verdict = pre.bucket === 'mixed' ? 'mixed' : 'clear';
+    mixedActions = pre.bucket === 'mixed' ? [recommendedAction, legal.canCall ? 'call' : 'fold'] : [recommendedAction];
     summaryZh = pre.reasonZh;
-  } else {
-    // Postflop scientific recommendation combining Equity, Pot Odds, Outs, SPR & Texture
-    const hasStrongDraw = outs.estimatedOuts >= 8;
-    const category = currentHandEval?.category ?? 0;
-
-    if (toCall === 0) {
-      // Hero can Check or Bet
-      if (equity.equityPct >= 66 || category >= 2) {
-        recommendedAction = legal.canBet ? 'bet' : 'check';
-        const frac = boardTexture?.wetness === 'wet' ? 0.7 : boardTexture?.wetness === 'dry' ? 0.35 : 0.55;
-        recommendedSizing = legal.canBet
-          ? Math.max(legal.minBetOrRaiseTo, Math.min(legal.maxBetOrRaiseTo, Math.round(state.pot * frac)))
-          : undefined;
-        confidencePct = 84;
-        conceptTags.push('價值下注 (Value Bet)', boardTexture?.wetness === 'wet' ? '保護底池 (Protection)' : '牌面尺度 (Sizing)');
-        summaryZh = `你的牌力勝率達 ${equity.equityPct}%（${currentHandEval?.descriptionZh ?? ''}），建議主動價值下注約 ${Math.round(frac * 100)}% 底池來累積籌碼並收取聽牌費用。`;
-      } else if (hasStrongDraw && state.street !== 'river' && legal.canBet) {
-        recommendedAction = 'bet';
-        recommendedSizing = Math.max(
-          legal.minBetOrRaiseTo,
-          Math.min(legal.maxBetOrRaiseTo, Math.round(state.pot * 0.55)),
-        );
-        confidencePct = 74;
-        conceptTags.push('半詐唬 (Semi-Bluff)', `聽牌 ${outs.estimatedOuts} Outs`);
-        summaryZh = `雖然目前尚未成牌，但你擁有 ${outs.estimatedOuts} 張補牌（二四法則約 ${outs.ruleOf2And4Pct}% 命中率），適合用半詐唬 (Semi-Bluff) 同時爭取棄牌率與成牌價值。`;
-      } else {
-        recommendedAction = 'check';
-        confidencePct = 79;
-        conceptTags.push('底池控制 (Pot Control)');
-        summaryZh = `目前勝率 ${equity.equityPct}%，屬於中等攤牌價值或空氣牌，建議過牌控池 (Check) 避免把底池做大到自己難以承受的程度。`;
-      }
-    } else {
-      // Facing a bet -> Compare Equity vs Pot Odds + Implied Odds / Raise for Value
-      conceptTags.push(`底池賠率 ${potOddsPct}%`, `MDF ${mdfPct}%`);
-      if (equity.equityPct >= 72 && legal.canRaise) {
-        recommendedAction = 'raise';
-        recommendedSizing = Math.max(
-          legal.minBetOrRaiseTo,
-          Math.min(legal.maxBetOrRaiseTo, Math.round(state.currentBet * 2.8)),
-        );
-        confidencePct = 87;
-        conceptTags.push('價值加注 (Value Raise)');
-        summaryZh = `你的勝率高達 ${equity.equityPct}%，遠超過對手下注範圍，建議加注 (Raise) 榨取最大價值（SPR=${spr}）。`;
-      } else if (equity.equityPct >= potOddsPct - (hasStrongDraw ? 4 : 0)) {
-        recommendedAction = 'call';
-        confidencePct = 82;
-        if (hasStrongDraw) conceptTags.push('隱含賠率 (Implied Odds)');
-        summaryZh = `跟注只需 ${potOddsPct}% 勝率即可保本，而你的估算勝率為 ${equity.equityPct}%（直接 EV ≈ ${evCallBb >= 0 ? '+' : ''}${evCallBb} BB），屬於正期望值跟注。`;
-      } else {
-        recommendedAction = 'fold';
-        confidencePct = 85;
-        conceptTags.push('紀律棄牌 (-EV Call Avoidance)');
-        summaryZh = `面對此下注你需要至少 ${potOddsPct}% 勝率才划算，但目前勝率僅 ${equity.equityPct}%（跟注期望值 ${evCallBb} BB），長遠來看棄牌能幫你省下籌碼。`;
-      }
+    const limpers = state.actions.filter((a) => a.street === 'preflop' && a.type === 'call' && state.streetRaiseCount <= 1).length;
+    if (limpers > 0 && state.streetRaiseCount <= 1 && pre.recommendedAction === 'raise' && toCall > 0) {
+      summaryZh = `前面有 ${limpers} 人平跟 (Limp)。${startingHand.notation} 夠強，用「隔離加注 (Iso-Raise)」約 ${2.5 + limpers}–${3 + limpers}BB 把弱牌趕走、爭取單挑與主動權。`;
     }
+
+    whyZh.push(`起手牌 ${startingHand.notation}：${startingHand.tierLabelZh}`);
+    if (state.streetRaiseCount <= 1 && toCall > 0 && limpers > 0) {
+      whyZh.push(`有 ${limpers} 人平跟、沒人加注 → 平跟者的範圍通常偏弱，適合加注隔離；不夠強就棄牌，不要跟著平跟。`);
+    } else if (state.streetRaiseCount <= 1 && toCall > 0) {
+      whyZh.push(`前面沒人加注 → 你是「開池者」。標準做法是加注或棄牌，避免平跟 (Limp)。`);
+    } else if (state.streetRaiseCount <= 1 && toCall === 0) {
+      whyZh.push(`你在大盲且沒人加注 → 可以免費看翻牌；只有強牌才值得加注。`);
+    } else if (state.streetRaiseCount === 2) {
+      whyZh.push(`有人已加注 → 只用比開池者更強或有位置優勢的牌繼續。`);
+    }
+    if (analysis && analysis.villains.length) {
+      const v = analysis.villains[0];
+      whyZh.push(`你對上 ${v.position}（${v.lineZh}，約 ${v.widthPct}% 手牌）的勝率約 ${equity.equityPct}%。`);
+    }
+    if (toCall > 0) whyZh.push(`跟注需要 ${toCall}，底池賠率 ${potOddsPct}%。`);
+  } else if (analysis) {
+    const best = analysis.best;
+    const sorted = [...options].sort((a, b) => b.evBb - a.evBb);
+    const second = sorted.find((o) => o.action !== best.action);
+    const gap = second ? best.evBb - second.evBb : 99;
+    recommendedAction = best.action;
+    recommendedSizing = best.amount && (best.action === 'bet' || best.action === 'raise' || best.action === 'all-in') ? best.amount : undefined;
+    verdict = analysis.mixedActions.length > 1 ? 'mixed' : gap < 0.6 ? 'close' : 'clear';
+
+    const madeTxt = madeHand ? madeHand.labelZh : currentHandEval?.descriptionZh ?? '';
+    whyZh.push(`你的牌：${madeTxt}${outs.estimatedOuts > 0 ? `，另有 ${outs.estimatedOuts} 張補牌 (Outs)` : ''}。`);
+    for (const v of analysis.villains.slice(0, 2)) {
+      whyZh.push(`${v.name}（${v.position}）的行動線：${v.lineZh}，推估範圍約 ${v.widthPct}% 手牌。`);
+    }
+    whyZh.push(`對這些範圍你的勝率 ≈ ${equity.equityPct}%（若當作隨機手牌則是 ${equityVsRandomPct}%，差距就是「讀範圍」的價值）。`);
+    if (toCall > 0) {
+      whyZh.push(`跟注要投入 ${toCall}，保本勝率 = ${toCall} ÷ (${state.pot} + ${toCall}) = ${potOddsPct}%。${eq * 100 >= potOddsPct ? '勝率高於保本線 ✓' : '勝率低於保本線 ✗'}`);
+    }
+    if (best.action === 'bet' || best.action === 'raise' || best.action === 'all-in') {
+      whyZh.push(`下注的 EV 來自兩部分：對手棄牌（約 ${best.foldEqPct}%）＋ 被跟注時仍有 ${best.eqWhenCalledPct}% 勝率。`);
+    }
+
+    if (best.action === 'bet' || best.action === 'raise') {
+      const strongValue = (best.eqWhenCalledPct ?? 0) >= 50;
+      conceptTags.push(strongValue ? '價值下注 (Value)' : outs.estimatedOuts >= 8 ? '半詐唬 (Semi-Bluff)' : '詐唬 / 棄牌率 (Fold Equity)');
+      summaryZh = strongValue
+        ? `${madeTxt}對上對手範圍仍領先，建議${best.labelZh}，讓較差的牌付錢。`
+        : `直接攤牌勝率不高，但下注能讓對手棄掉約 ${best.foldEqPct}% 的範圍，${best.labelZh} 是 EV 最高的選擇。`;
+    } else if (best.action === 'all-in') {
+      conceptTags.push('低 SPR 全下');
+      summaryZh = `SPR 只有 ${spr}，${madeTxt}足以把籌碼全部投入，全下 EV 最高。`;
+    } else if (best.action === 'call') {
+      conceptTags.push(`底池賠率 ${potOddsPct}%`, '抓詐唬 / 跟注 (Bluff-Catch)');
+      summaryZh = `對手的範圍中仍有不少比你差的牌（或你有聽牌），勝率 ${equity.equityPct}% 高於保本 ${potOddsPct}%，跟注 EV ${best.evBb >= 0 ? '+' : ''}${best.evBb} BB。`;
+    } else if (best.action === 'check') {
+      conceptTags.push('底池控制 (Pot Control)');
+      summaryZh = `下注時對手只會用更強的牌跟注，${madeTxt}此時過牌最划算（保留攤牌價值、避免被加注）。`;
+    } else {
+      conceptTags.push('紀律棄牌');
+      summaryZh = `對手行動線代表很強的範圍，你的勝率 ${equity.equityPct}% 不足保本 ${potOddsPct}%，棄牌省下籌碼。`;
+    }
+    if (verdict === 'mixed') {
+      summaryZh += `（${analysis.mixedActions.map(actionZh).join(' / ')} 的 EV 相近，屬於混合策略，兩者皆可。）`;
+      conceptTags.push('混合策略 (Mixed)');
+    }
+    if (boardTexture) conceptTags.push(boardTexture.wetnessLabelZh);
   }
 
-  return {
+  const confidencePct = verdict === 'clear' ? 88 : verdict === 'close' ? 70 : 52;
+  const evFoldBb = 0;
+
+  const snapshot: LiveCoachSnapshot = {
     street: state.street,
     position: hero.position,
     startingHand,
     currentHandEval,
+    madeHand,
     equity,
+    equityVsRandomPct,
     outs,
     boardTexture,
     potOddsPct,
@@ -216,12 +286,28 @@ export function computeLiveCoachSnapshot(
     evFoldBb,
     recommendedAction,
     recommendedSizing,
+    verdict,
     confidencePct,
+    mixedActions,
     summaryZh,
+    whyZh,
     conceptTags,
+    options,
+    villains: analysis?.villains ?? [],
+    primaryVillain: analysis?.primaryVillain ?? null,
+    inPosition: analysis?.inPosition ?? false,
     rangeMatrix,
   };
+
+  // Only cache snapshots for decision points (avoid unbounded growth while AIs act)
+  if (isHeroTurn) {
+    if (snapshotCache.size > 24) snapshotCache.clear();
+    snapshotCache.set(key, snapshot);
+  }
+  return snapshot;
 }
+
+const normalize = (a: ActionType): ActionType => (a === 'all-in' ? 'raise' : a === 'bet' ? 'raise' : a);
 
 /**
  * Audits a Hero decision right before it is applied, quantifying EV Loss (in BB)
@@ -233,71 +319,85 @@ export function auditHeroDecision(
   heroAction: ActionType,
   heroTargetBet?: number,
 ): DecisionAudit | null {
-  const snap = computeLiveCoachSnapshot(state, heroSeatIndex, 700);
+  const snap = computeLiveCoachSnapshot(state, heroSeatIndex, 900);
   if (!snap) return null;
 
   const hero = state.seats[heroSeatIndex];
   const legal = getLegalActions(state, heroSeatIndex);
-  const bb = Math.max(1, state.config.bigBlind);
 
-  const normalizedHero: ActionType =
-    heroAction === 'all-in' ? (legal.canRaise ? 'raise' : legal.canBet ? 'bet' : 'call') : heroAction;
+  let normalizedHero: ActionType = heroAction;
+  let heroTarget = heroTargetBet;
+  if (heroAction === 'all-in') {
+    normalizedHero = legal.canRaise ? 'raise' : legal.canBet ? 'bet' : legal.canCall ? 'call' : 'check';
+    heroTarget = legal.maxBetOrRaiseTo;
+  }
+  if (normalizedHero === 'fold' && !legal.canFold) normalizedHero = 'check';
+  if ((normalizedHero === 'bet' || normalizedHero === 'raise') && heroTarget === undefined) {
+    heroTarget = legal.minBetOrRaiseTo;
+  }
+  if (heroTarget !== undefined) {
+    heroTarget = Math.max(legal.minBetOrRaiseTo, Math.min(legal.maxBetOrRaiseTo, Math.round(heroTarget)));
+  }
 
-  const eq = snap.equity.equityPct / 100;
-  const potBb = state.pot / bb;
-  const callBb = legal.toCall / bb;
-
-  // Estimate action EV in BB
-  const evalActionEvBb = (act: ActionType, targetBet?: number): number => {
-    if (act === 'fold') return 0;
-    if (act === 'check') return eq * potBb;
-    if (act === 'call') return eq * (potBb + callBb) - (1 - eq) * callBb;
-    // Bet or raise: blend fold equity + showdown equity
-    const betChips = Math.max(
-      legal.minBetOrRaiseTo,
-      Math.min(legal.maxBetOrRaiseTo, targetBet ?? snap.recommendedSizing ?? legal.minBetOrRaiseTo),
-    );
-    const addedBb = Math.max(0, (betChips - hero.streetBet) / bb);
-    const foldEq = act === 'raise' ? 0.34 : 0.38;
-    const calledEv = eq * (potBb + addedBb * 2) - (1 - eq) * addedBb;
-    return foldEq * potBb + (1 - foldEq) * calledEv;
-  };
-
-  const evHeroBb = Number(evalActionEvBb(normalizedHero, heroTargetBet).toFixed(2));
-  const evOptRaw = evalActionEvBb(snap.recommendedAction, snap.recommendedSizing);
-  const evOptimalBb = Number(Math.max(evHeroBb, evOptRaw).toFixed(2));
-
-  // If hero matched recommended action family, small sizing diff is minimal loss
-  let evLossBb = Math.max(0, Number((evOptimalBb - evHeroBb).toFixed(2)));
-  if (
-    normalizedHero === snap.recommendedAction ||
-    (normalizedHero === 'bet' && snap.recommendedAction === 'raise') ||
-    (normalizedHero === 'raise' && snap.recommendedAction === 'bet')
-  ) {
-    evLossBb = Math.min(evLossBb, 0.25);
-  } else if (state.street === 'preflop') {
-    // Anchor preflop deviations meaningfully even when raw Monte Carlo equity looks close
-    if (snap.recommendedAction === 'fold' && (normalizedHero === 'call' || normalizedHero === 'raise')) {
-      evLossBb = Math.max(evLossBb, normalizedHero === 'raise' ? 1.8 : 1.1);
-    } else if (snap.recommendedAction === 'raise' && normalizedHero === 'fold') {
-      evLossBb = Math.max(evLossBb, 1.5);
-    } else if (snap.recommendedAction === 'raise' && normalizedHero === 'call') {
-      // Open-limping or passive calling with premium
-      evLossBb = Math.max(evLossBb, 0.75);
+  // Price the exact option the hero chose
+  let options = snap.options;
+  const isAggro = normalizedHero === 'bet' || normalizedHero === 'raise';
+  let heroOpt = options.find((o) =>
+    isAggro
+      ? (o.action === 'bet' || o.action === 'raise' || o.action === 'all-in') && o.amount === heroTarget
+      : o.action === normalizedHero,
+  );
+  if (!heroOpt && isAggro && heroTarget !== undefined) {
+    const re = analyzeDecision(state, heroSeatIndex, { iterations: 600, extraTargets: [heroTarget] });
+    if (re) {
+      options = re.options;
+      heroOpt = re.options.find((o) => (o.action === 'bet' || o.action === 'raise' || o.action === 'all-in') && o.amount === heroTarget);
     }
+  }
+  const bestOpt = options.reduce<ActionOption | undefined>((b, o) => (!b || o.evBb > b.evBb ? o : b), undefined);
+  const evHeroBb = heroOpt?.evBb ?? 0;
+  const evOptimalBb = Math.max(evHeroBb, bestOpt?.evBb ?? 0);
+
+  const matchesFamily = normalize(normalizedHero) === normalize(snap.recommendedAction);
+  const inMixed = snap.mixedActions.some((m) => normalize(m) === normalize(normalizedHero));
+  let evLossBb: number;
+
+  if (state.street === 'preflop') {
+    // Preflop strategy is anchored on the solver-style charts; EV numbers are shown for context.
+    if (matchesFamily || inMixed) {
+      evLossBb = 0;
+    } else if (snap.recommendedAction === 'fold') {
+      evLossBb = normalizedHero === 'raise' || normalizedHero === 'bet' ? 1.6 : 1.0;
+      // Calling a tiny completion / limping is a smaller leak than raising junk
+      if (normalizedHero === 'call' && legal.toCall <= state.config.bigBlind / 2) evLossBb = 0.6;
+    } else if (normalizedHero === 'fold') {
+      evLossBb = snap.recommendedAction === 'call' ? 1.0 : 1.5;
+    } else if (snap.recommendedAction === 'raise' || snap.recommendedAction === 'all-in') {
+      evLossBb = 0.75; // passive call instead of raise
+    } else {
+      evLossBb = 0.9; // raise instead of call
+    }
+    // Scale with how much is at stake (facing 3-bets/4-bets costs more)
+    if (state.streetRaiseCount >= 3 && evLossBb > 0) evLossBb *= 1.6;
+    evLossBb = Number(evLossBb.toFixed(2));
+  } else {
+    evLossBb = Math.max(0, Number((evOptimalBb - evHeroBb).toFixed(2)));
+    if (inMixed) evLossBb = Math.min(evLossBb, 0.1);
   }
 
   let grade: DecisionAudit['grade'] = 'optimal';
-  if (evLossBb <= 0.35) grade = 'optimal';
+  if (evLossBb <= 0.3) grade = 'optimal';
   else if (evLossBb <= 0.9) grade = 'good';
   else if (evLossBb <= 2.0) grade = 'inaccuracy';
   else if (evLossBb <= 4.0) grade = 'mistake';
   else grade = 'blunder';
 
+  const recLabel = `${actionZh(snap.recommendedAction)}${snap.recommendedSizing ? ` ${snap.recommendedSizing}` : ''}`;
+  const heroLabel = `${actionZh(normalizedHero)}${isAggro && heroTarget ? ` ${heroTarget}` : ''}`;
   const explanationZh =
     grade === 'optimal' || grade === 'good'
-      ? `精準決策！${snap.summaryZh}`
-      : `建議動作為「${snap.recommendedAction.toUpperCase()}」${snap.recommendedSizing ? ` (目標 ${snap.recommendedSizing})` : ''}，與你的「${normalizedHero.toUpperCase()}」相比估計損失 ${evLossBb} BB。原因：${snap.summaryZh}`;
+      ? `${heroLabel} ✓ ${inMixed && !matchesFamily ? '（混合策略中的可行選擇）' : ''}${snap.summaryZh}`
+      : `建議「${recLabel}」，你選「${heroLabel}」，估計損失 ${evLossBb} BB。${snap.summaryZh}`;
 
   return {
     handNumber: state.handNumber,
@@ -308,19 +408,20 @@ export function auditHeroDecision(
     potBefore: state.pot,
     toCall: legal.toCall,
     heroAction: normalizedHero,
-    heroAmount: heroTargetBet ?? legal.callAmount,
+    heroAmount: isAggro ? (heroTarget ?? 0) : normalizedHero === 'call' ? legal.callAmount : 0,
     recommendedAction: snap.recommendedAction,
     recommendedSizing: snap.recommendedSizing,
     equityPct: snap.equity.equityPct,
     potOddsPct: snap.potOddsPct,
     evHeroBb,
-    evOptimalBb,
+    evOptimalBb: Number(evOptimalBb.toFixed(2)),
     evLossBb,
     grade,
     explanationZh,
     conceptTags: snap.conceptTags,
   };
 }
+
 
 export interface LeakDiagnostic {
   metric: string;

@@ -4,6 +4,23 @@ const RANK_TEXT = {
   10: '10', 11: 'J', 12: 'Q', 13: 'K', 14: 'A',
 };
 
+export const PERSONA_META = {
+  'gto-pro': { icon: '🧠', hue: 205, label: 'GTO' },
+  'tag-reg': { icon: '🎯', hue: 150, label: 'TAG' },
+  'lag-crusher': { icon: '🔥', hue: 18, label: 'LAG' },
+  'calling-station': { icon: '🐟', hue: 190, label: '跟注站' },
+  'nit-rock': { icon: '🪨', hue: 260, label: '緊弱' },
+  maniac: { icon: '🌪️', hue: 330, label: '瘋狂' },
+};
+
+export const PROVIDER_SHORT = {
+  'builtin-gto': '內建',
+  agy: 'AGY',
+  claude: 'CLAUDE',
+  codex: 'CODEX',
+  'openai-compat': 'API',
+};
+
 export function escapeHtml(str) {
   return String(str ?? '')
     .replaceAll('&', '&amp;')
@@ -12,174 +29,285 @@ export function escapeHtml(str) {
     .replaceAll('"', '&quot;');
 }
 
-export function renderCardHtml(card, small = false) {
+export function fmt(n) {
+  return Number(n ?? 0).toLocaleString('en-US');
+}
+
+export function renderCardHtml(card, size = '', extraClass = '') {
+  const sizeClass = size === true ? 'sm' : size || '';
   if (!card) {
-    return `<div class="playing-card back ${small ? 'sm' : ''}"></div>`;
+    return `<div class="playing-card back ${sizeClass} ${extraClass}"></div>`;
   }
   const sym = SUIT_SYMBOLS[card.suit] ?? card.suit;
   const rank = RANK_TEXT[card.rank] ?? card.rank;
   return `
-    <div class="playing-card suit-${card.suit} ${small ? 'sm' : ''}" title="${card.code}">
-      <div class="card-corner">
-        <span class="card-rank">${rank}</span>
-        <span class="card-suit-small">${sym}</span>
-      </div>
+    <div class="playing-card suit-${card.suit} ${sizeClass} ${extraClass}" title="${card.code}">
+      <div class="card-corner"><span class="card-rank">${rank}</span><span class="card-suit-small">${sym}</span></div>
       <span class="card-suit-center">${sym}</span>
-    </div>
-  `;
+    </div>`;
 }
 
-// Clean radial coordinates (% left, % top) around the oval felt.
-// Seat 0 (Hero) is always anchored bottom-center.
-const SEAT_POSITIONS_6 = [
-  { left: 50, top: 96 }, // Seat 0 (Hero - Bottom Center)
-  { left: 8, top: 72 },  // Seat 1 (Bottom Left)
-  { left: 10, top: 20 }, // Seat 2 (Top Left)
-  { left: 50, top: 4 },  // Seat 3 (Top Center)
-  { left: 90, top: 20 }, // Seat 4 (Top Right)
-  { left: 92, top: 72 }, // Seat 5 (Bottom Right)
-];
+/** Inline text card, e.g. for history lists: A♠ */
+export function miniCard(code) {
+  if (!code) return '';
+  const r = code[0] === 'T' ? '10' : code[0];
+  const s = code[1];
+  return `<span class="mini-card s-${s}">${r}${SUIT_SYMBOLS[s] ?? s}</span>`;
+}
 
-const SEAT_POSITIONS_2 = [
-  { left: 50, top: 96 }, // Hero
-  { left: 50, top: 4 },  // Villain
-];
+// Seat anchor angles (degrees, screen coords: 0 = right, 90 = bottom). Seat order is clockwise.
+const ANGLES_6 = [90, 150, 210, 270, 330, 30];
+const ANGLES_2 = [90, 270];
 
-const PROVIDER_SHORT = {
-  'builtin-gto': 'GTO',
-  agy: 'AGY',
-  claude: 'CLAUDE',
-  codex: 'CODEX',
-  'openai-compat': 'API',
+function polar(angleDeg, rx, ry, cx = 50, cy = 49) {
+  const a = (angleDeg * Math.PI) / 180;
+  return { left: cx + rx * Math.cos(a), top: cy + ry * Math.sin(a) };
+}
+
+function actionClass(lastAction) {
+  if (!lastAction) return '';
+  const a = lastAction.toLowerCase();
+  if (a.startsWith('fold')) return 'act-fold';
+  if (a.startsWith('check')) return 'act-check';
+  if (a.startsWith('call')) return 'act-call';
+  if (a.startsWith('all-in')) return 'act-allin';
+  if (a.startsWith('bet')) return 'act-bet';
+  if (a.startsWith('raise')) return 'act-raise';
+  return 'act-blind';
+}
+
+const ACTION_LABEL_ZH = {
+  fold: '棄牌',
+  check: '過牌',
+  call: '跟注',
+  bet: '下注',
+  raise: '加注到',
+  'all-in': '全下',
+  sb: '小盲',
+  bb: '大盲',
 };
+
+function localizeAction(lastAction) {
+  if (!lastAction) return '';
+  const [verb, ...rest] = lastAction.split(' ');
+  const zh = ACTION_LABEL_ZH[verb.toLowerCase()] ?? verb;
+  return `${zh}${rest.length ? ` ${fmt(rest.join(' '))}` : ''}`;
+}
+
+function chipStackHtml(amount, bb) {
+  const ratio = amount / Math.max(1, bb);
+  const colors = ratio >= 50 ? ['c100', 'c500', 'c500'] : ratio >= 10 ? ['c25', 'c100', 'c100'] : ratio >= 3 ? ['c5', 'c25'] : ratio >= 1 ? ['c5'] : ['c1'];
+  return `<span class="chip-stack">${colors
+    .map((c, i) => `<span class="chip ${c}" style="top:${-i * 3}px"></span>`)
+    .join('')}</span>`;
+}
+
+// Animation bookkeeping: only animate cards that are new since the last render.
+let lastHandKey = '';
+let lastBoardLen = 0;
+let lastHeroDealt = '';
 
 export function renderPokerTable(view, aiThinkingSeatIndex) {
   const bb = Math.max(1, view.config.bigBlind);
+  const handKey = `${view.sessionId}:${view.handNumber}:${view.activeScenarioId ?? ''}`;
+  const newHand = handKey !== lastHandKey;
+  if (newHand) {
+    lastHandKey = handKey;
+    lastBoardLen = 0;
+  }
 
-  // Top metadata pill
+  // ----- Meta pill -----
   const metaPill = document.getElementById('table-meta-pill');
-  const anteTxt = view.config.ante > 0 ? ` · Ante ${view.config.ante}` : '';
-  const lvlTxt = view.config.mode === 'sng-6max' ? ` · Lv.${view.blindLevel}` : '';
-  metaPill.textContent = `Hand #${view.handNumber} · Blinds ${view.config.smallBlind}/${view.config.bigBlind}${anteTxt}${lvlTxt}`;
+  const parts = [`<strong>Hand #${view.handNumber}</strong>`, `盲注 ${view.config.smallBlind}/${view.config.bigBlind}`];
+  if (view.config.ante > 0) parts.push(`Ante ${view.config.ante}`);
+  if (view.config.mode === 'sng-6max') {
+    parts.push(`Lv.${view.blindLevel}`);
+    if (view.tournament) parts.push(`剩 ${view.tournament.playersLeft}/${view.tournament.totalPlayers} 人`);
+  }
+  metaPill.innerHTML = parts.join('<span class="meta-dot"></span>');
 
-  // Scenario banner
+  // ----- Scenario banner -----
   const scenBanner = document.getElementById('scenario-banner');
   if (view.activeScenarioTitle) {
     scenBanner.classList.remove('hidden');
     scenBanner.innerHTML = `
-      <span>🎯 <strong>情境訓練模式：</strong>${escapeHtml(view.activeScenarioTitle)}</span>
-      <button class="small-btn" id="btn-exit-scenario">回到一般發牌</button>
-    `;
+      <span>🎯 <strong>情境訓練：</strong>${escapeHtml(view.activeScenarioTitle)} <span style="color:var(--text-2)">（不計入 HUD 與籌碼）</span></span>
+      <button class="small-btn" id="btn-exit-scenario">結束情境，回到牌桌</button>`;
   } else {
     scenBanner.classList.add('hidden');
     scenBanner.innerHTML = '';
   }
 
-  // Street & Pot
-  const streetBadge = document.getElementById('street-badge');
-  streetBadge.textContent = view.handNumber === 0 ? 'READY' : view.street.toUpperCase();
+  // ----- Street & pot -----
+  const streetZh = { preflop: '翻牌前', flop: '翻牌', turn: '轉牌', river: '河牌', showdown: '攤牌' };
+  document.getElementById('street-badge').textContent =
+    view.handNumber === 0 ? 'READY' : (streetZh[view.street] ?? view.street).toUpperCase();
+  document.getElementById('pot-display').innerHTML =
+    `${chipStackHtml(view.pot, bb)} 底池 ${fmt(view.pot)} <small>${(view.pot / bb).toFixed(1)} BB</small>`;
 
-  const potDisplay = document.getElementById('pot-display');
-  const potBb = (view.pot / bb).toFixed(1);
-  const sidePotCount = view.pots.length > 1 ? ` · 含 ${view.pots.length - 1} 個邊池` : '';
-  potDisplay.textContent = `底池 ${view.pot} (${potBb} BB)${sidePotCount}`;
+  const sidePotsEl = document.getElementById('side-pots');
+  sidePotsEl.innerHTML =
+    view.pots.length > 1
+      ? view.pots
+          .map((p, i) => `<span class="side-pot">${i === 0 ? '主池' : `邊池 ${i}`} ${fmt(p.amount)}</span>`)
+          .join('')
+      : '';
 
-  // Community Board
+  // ----- Board -----
   const boardEl = document.getElementById('board-cards');
+  const highlight = new Set();
+  const topWinner = !view.handActive ? view.winners.find((w) => w.handEval) : null;
+  if (topWinner?.handEval?.bestFive) for (const c of topWinner.handEval.bestFive) highlight.add(c.code);
   const slots = [];
   for (let i = 0; i < 5; i++) {
-    if (view.board[i]) {
-      slots.push(renderCardHtml(view.board[i], false));
+    const c = view.board[i];
+    if (c) {
+      const anim = i >= lastBoardLen ? 'flip-in' : '';
+      const style = anim ? ` style="animation-delay:${(i - lastBoardLen) * 110}ms"` : '';
+      const hl = highlight.has(c.code) ? 'highlight' : '';
+      slots.push(renderCardHtml(c, '', `${anim} ${hl}`).replace('class="playing-card', `${style} class="playing-card`));
     } else {
       slots.push('<div class="card-slot"></div>');
     }
   }
   boardEl.innerHTML = slots.join('');
+  lastBoardLen = view.board.length;
 
-  // Winner Banner
+  // ----- Result banner -----
   const winnerBanner = document.getElementById('winner-banner');
+  const lastHand = view.recentHands[0];
+  const sameHand = lastHand && lastHand.handNumber === view.handNumber;
   if (!view.handActive && view.winners.length > 0) {
-    winnerBanner.classList.remove('hidden');
-    const lines = view.winners.map((w) => {
-      const desc = w.wonByFold
-        ? '對手全數棄牌獲勝'
-        : w.handEval?.descriptionZh ?? '攤牌獲勝';
-      return `🏆 <strong>${escapeHtml(w.playerName)}</strong> 贏得 <strong>${w.amount}</strong> 籌碼（${escapeHtml(desc)}）`;
+    const bySeat = new Map();
+    for (const w of view.winners) {
+      const cur = bySeat.get(w.seatIndex) ?? { ...w, amount: 0 };
+      cur.amount += w.amount;
+      bySeat.set(w.seatIndex, cur);
+    }
+    const lines = Array.from(bySeat.values()).map((w) => {
+      const desc = w.wonByFold ? '其他人棄牌' : w.handEval?.descriptionZh ?? '攤牌';
+      return `🏆 ${escapeHtml(w.playerName)} 贏得 ${fmt(w.amount)}（${escapeHtml(desc)}）`;
     });
-    winnerBanner.innerHTML = lines.join('<br/>');
+    let sub = '';
+    if (sameHand) {
+      const net = lastHand.heroNetChips;
+      sub = `你本手 ${net >= 0 ? '+' : ''}${fmt(net)}（${lastHand.heroNetBb >= 0 ? '+' : ''}${lastHand.heroNetBb} BB）`;
+      if (lastHand.heroAudits.length) sub += ` · 決策損失 ${lastHand.totalEvLossBb} BB`;
+    }
+    const t = view.tournament;
+    if (t?.over) {
+      sub = t.heroPlace === 1 ? '🥇 恭喜！你贏下了整場 SNG！' : `SNG 結束：你獲得第 ${t.heroPlace ?? '?'} 名${t.winnerName ? ` · 冠軍 ${escapeHtml(t.winnerName)}` : ''}`;
+    }
+    winnerBanner.classList.remove('hidden');
+    winnerBanner.innerHTML = `<div class="result-main">${lines.join('<br/>')}</div>${sub ? `<div class="result-sub">${sub}</div>` : ''}`;
   } else {
     winnerBanner.classList.add('hidden');
     winnerBanner.innerHTML = '';
   }
 
-  // Seats Layer
-  const seatsLayer = document.getElementById('seats-layer');
-  const winnerSeats = new Set(view.winners.map((w) => w.seatIndex));
-  const coords = view.seats.length === 2 ? SEAT_POSITIONS_2 : SEAT_POSITIONS_6;
+  // ----- Seats, bets, dealer button -----
+  const angles = view.seats.length === 2 ? ANGLES_2 : ANGLES_6;
+  const winnerAmounts = new Map();
+  if (!view.handActive) {
+    for (const w of view.winners) winnerAmounts.set(w.seatIndex, (winnerAmounts.get(w.seatIndex) ?? 0) + w.amount);
+  }
+  const showdownEvals = new Map();
+  if (sameHand && !view.handActive) {
+    for (const s of lastHand.seats) if (s.handEval && !s.folded) showdownEvals.set(s.seatIndex, s.handEval);
+  }
+  const heroSeat = view.seats[view.heroSeatIndex];
+  const heroDealtKey = `${handKey}:${heroSeat?.holeCards.map((c) => c.code).join('') ?? ''}`;
+  const animateDeal = heroDealtKey !== lastHeroDealt && view.handActive;
+  lastHeroDealt = heroDealtKey;
 
-  seatsLayer.innerHTML = view.seats
-    .map((seat, idx) => {
-      const pos = coords[idx] ?? { left: 50, top: 50 };
-      const isActing = view.handActive && view.actingSeatIndex === seat.seatIndex;
-      const isThinking = aiThinkingSeatIndex === seat.seatIndex;
-      const isWinner = !view.handActive && winnerSeats.has(seat.seatIndex);
-      const isDealer = view.handNumber > 0 && view.dealerSeatIndex === seat.seatIndex;
+  const seatsHtml = [];
+  const betsHtml = [];
+  view.seats.forEach((seat, idx) => {
+    const ang = angles[idx] ?? 90;
+    const pos = polar(ang, 41, 38.5);
+    const isActing = view.handActive && view.actingSeatIndex === seat.seatIndex;
+    const isThinking = aiThinkingSeatIndex === seat.seatIndex;
+    const won = winnerAmounts.get(seat.seatIndex);
+    const isHero = seat.isHuman;
 
-      let cardsHtml = '';
-      if (seat.holeCards.length === 2) {
-        cardsHtml =
-          renderCardHtml(seat.holeCards[0], !seat.isHuman) +
-          renderCardHtml(seat.holeCards[1], !seat.isHuman);
-      } else if (seat.cardsHidden) {
-        cardsHtml = renderCardHtml(null, true) + renderCardHtml(null, true);
+    // Cards
+    let cardsHtml = '';
+    const dealClass = animateDeal ? 'deal-in' : '';
+    if (seat.holeCards.length === 2) {
+      const reveal = isHero || seat.shownAtShowdown || !view.handActive;
+      if (reveal) {
+        const studyOnly = !isHero && !seat.shownAtShowdown;
+        if (studyOnly && !view.config.coachMode) {
+          cardsHtml = '';
+        } else {
+          const extra = `${studyOnly ? 'dimmed' : ''} ${dealClass}`;
+          const size = isHero ? 'lg' : 'sm';
+          cardsHtml = seat.holeCards
+            .map((c, i) => renderCardHtml(c, size, `${extra} ${highlight.has(c.code) ? 'highlight' : ''}`).replace('class="playing-card', `style="animation-delay:${i * 90 + idx * 40}ms" class="playing-card`))
+            .join('');
+        }
       }
+    } else if (seat.cardsHidden) {
+      cardsHtml = [0, 1]
+        .map((i) => renderCardHtml(null, 'sm', dealClass).replace('class="playing-card', `style="animation-delay:${i * 90 + idx * 40}ms" class="playing-card`))
+        .join('');
+    }
 
-      const providerKey = seat.aiConfig?.provider ?? 'builtin-gto';
-      const providerBadge = seat.isHuman
-        ? '<span class="provider-pill p-builtin-gto">HERO</span>'
-        : `<span class="provider-pill p-${providerKey}">${PROVIDER_SHORT[providerKey] ?? providerKey}</span>`;
+    const persona = PERSONA_META[seat.aiConfig?.persona] ?? { icon: '🙂', hue: 150, label: '' };
+    const avatarIcon = isHero ? '😎' : persona.icon;
+    const hue = isHero ? 152 : persona.hue;
+    const providerKey = seat.aiConfig?.provider ?? 'builtin-gto';
+    const providerPill = isHero
+      ? '<span class="provider-pill p-hero">YOU</span>'
+      : `<span class="provider-pill p-${providerKey}">${PROVIDER_SHORT[providerKey] ?? providerKey}</span>`;
+    const hudMini = seat.hud.handsPlayed >= 5 ? `VPIP ${seat.hud.vpip} / PFR ${seat.hud.pfr}` : persona.label;
 
-      const hudMini =
-        seat.hud.handsPlayed > 0
-          ? `VPIP ${seat.hud.vpip}% · PFR ${seat.hud.pfr}%`
-          : seat.isHuman
-            ? '等待統計'
-            : seat.aiConfig?.persona ?? '';
+    const talk = seat.lastThought?.tableTalk ? `<div class="seat-talk">「${escapeHtml(seat.lastThought.tableTalk)}」</div>` : '';
+    let under = '';
+    if (isThinking) {
+      under = `<div class="seat-thinking">${PROVIDER_SHORT[providerKey] ?? 'AI'} 思考中 <span class="dots"><span></span><span></span><span></span></span></div>`;
+    } else if (showdownEvals.has(seat.seatIndex)) {
+      under = `<div class="hand-label">${escapeHtml(showdownEvals.get(seat.seatIndex).categoryNameZh ?? '')}</div>`;
+    } else if (seat.lastAction && !(seat.streetBet > 0 && view.handActive && !seat.lastAction.startsWith('All'))) {
+      under = `<div class="seat-action ${actionClass(seat.lastAction)}">${escapeHtml(localizeAction(seat.lastAction))}</div>`;
+    } else if (seat.lastAction && seat.lastAction.startsWith('All')) {
+      under = `<div class="seat-action act-allin">全下</div>`;
+    }
 
-      const talkBubble =
-        seat.lastThought?.tableTalk
-          ? `<div class="seat-talk">「${escapeHtml(seat.lastThought.tableTalk)}」</div>`
-          : '';
-
-      const actionTag = isThinking
-        ? `<div class="seat-thinking">🤖 ${PROVIDER_SHORT[providerKey] ?? 'AI'} 思考中...</div>`
-        : seat.lastAction
-          ? `<div class="seat-action-pill">${escapeHtml(seat.lastAction)}${seat.streetBet > 0 ? ` · ${seat.streetBet}` : ''}</div>`
-          : '';
-
-      return `
-        <div class="seat-node ${seat.isHuman ? 'is-hero' : ''} ${seat.folded ? 'folded' : ''} ${isActing ? 'is-acting' : ''} ${isWinner ? 'is-winner' : ''}"
-             style="left:${pos.left}%; top:${pos.top}%;">
-          ${talkBubble}
-          <div class="seat-cards">${cardsHtml}</div>
-          <div class="seat-card-box">
-            ${isDealer ? '<div class="dealer-chip" title="Dealer Button">D</div>' : ''}
-            <div class="seat-header">
-              <span class="seat-name" title="${escapeHtml(seat.name)}">${escapeHtml(seat.name)}</span>
-              <span class="pos-badge pos-${seat.position}">${seat.position}</span>
-            </div>
-            <div class="seat-stack-row">
-              <span class="seat-chips">${seat.chips}</span>
-              <span class="seat-bb">${(seat.chips / bb).toFixed(1)} BB</span>
-            </div>
-            <div class="seat-meta-row">
-              ${providerBadge}
-              <span>${escapeHtml(hudMini)}</span>
-            </div>
+    const showPos = view.handNumber > 0 && !seat.sittingOut;
+    seatsHtml.push(`
+      <div class="seat ${isHero ? 'is-hero' : ''} ${!view.handActive && view.config.coachMode ? 'study' : ''} ${seat.folded && view.handNumber > 0 ? 'folded' : ''} ${seat.sittingOut ? 'sitting-out' : ''} ${isActing ? 'is-acting' : ''} ${won ? 'is-winner' : ''}"
+           style="left:${pos.left}%; top:${pos.top}%;">
+        ${talk}
+        <div class="seat-cards">${cardsHtml}</div>
+        <div class="seat-plate">
+          ${won ? `<div class="win-badge">+${fmt(won)}</div>` : ''}
+          ${showPos ? `<span class="pos-badge pos-${seat.position}">${seat.position}</span>` : ''}
+          <div class="avatar" style="--hue:${hue}">${avatarIcon}</div>
+          <div class="plate-info">
+            <span class="seat-name" title="${escapeHtml(seat.name)}">${escapeHtml(seat.name)}</span>
+            <span class="seat-stack">${seat.sittingOut ? '淘汰' : fmt(seat.chips)}<small>${seat.sittingOut ? '' : `${(seat.chips / bb).toFixed(1)}BB`}</small></span>
           </div>
-          ${actionTag}
         </div>
-      `;
-    })
-    .join('');
+        <div class="seat-sub">${providerPill}<span>${escapeHtml(hudMini)}</span></div>
+        ${under}
+      </div>`);
+
+    // Bet chips on the felt between the seat and the pot
+    if (view.handActive && seat.streetBet > 0) {
+      const bp = polar(ang, 25, 23);
+      betsHtml.push(`<div class="bet-chips" style="left:${bp.left}%; top:${bp.top}%;">${chipStackHtml(seat.streetBet, bb)}${fmt(seat.streetBet)}</div>`);
+    }
+  });
+
+  if (view.handNumber > 0) {
+    const dIdx = view.seats.findIndex((s) => s.seatIndex === view.dealerSeatIndex);
+    if (dIdx >= 0) {
+      const dp = polar((angles[dIdx] ?? 90) + (view.seats.length === 2 ? 26 : 24), 33, 30);
+      betsHtml.push(`<div class="dealer-button" style="left:${dp.left}%; top:${dp.top}%;" title="莊家按鈕 (Dealer Button)">D</div>`);
+    }
+  }
+
+  document.getElementById('seats-layer').innerHTML = seatsHtml.join('');
+  document.getElementById('bets-layer').innerHTML = betsHtml.join('');
 }

@@ -94,7 +94,10 @@ export function resolvePots(
     (seatIdx - dealerSeatIndex - 1 + totalSeats * 2) % totalSeats;
 
   pots.forEach((slice, potIndex) => {
-    const contenders = slice.eligibleSeats.filter((idx) => handEvals.has(idx));
+    let contenders = slice.eligibleSeats.filter((idx) => handEvals.has(idx));
+    // Orphaned slice (every contributor at this level folded): chips must not vanish —
+    // award it to the best remaining hand(s) among all live players.
+    if (contenders.length === 0) contenders = Array.from(handEvals.keys());
     if (contenders.length === 0) return;
 
     if (contenders.length === 1) {

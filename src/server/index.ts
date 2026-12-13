@@ -93,6 +93,7 @@ export function createRequestHandler(session = new GameSessionManager('cash-6max
         return sendJson(res, 200, {
           state: session.getClientView(),
           handSummary: result.handSummary ?? null,
+          audit: result.audit ?? null,
         });
       }
 

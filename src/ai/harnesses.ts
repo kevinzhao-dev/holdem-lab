@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, mkdirSync } from 'node:fs';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,6 +22,14 @@ import {
 } from './promptBuilder.ts';
 
 const execFileAsync = promisify(execFile);
+
+/** Empty working directory for spawned agent CLIs (see runProcessWithStdin). */
+const HARNESS_CWD = join(tmpdir(), 'holdem-lab-harness');
+try {
+  mkdirSync(HARNESS_CWD, { recursive: true });
+} catch {
+  // tmpdir not writable: spawn will fall back to an error and the built-in engine takes over
+}
 
 export interface HarnessStatusInfo {
   provider: HarnessProvider;
@@ -183,9 +191,12 @@ function runProcessWithStdin(
   timeoutMs: number,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
+    // Run agent CLIs from an empty scratch directory so they never pick up this repo's
+    // files / project instructions, and have nothing to read or modify.
     const child = spawn(binary, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env },
+      cwd: HARNESS_CWD,
     });
 
     let stdout = '';
