@@ -1,0 +1,26 @@
+{
+  "name": "holdem-lab",
+  "version": "1.0.0",
+  "description": "Open-source Texas Hold'em AI training lab & multi-agent harness arena (Antigravity, Claude Code, Codex CLI OAuth integration + GTO math analytics)",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node src/server/index.ts",
+    "dev": "node --watch src/server/index.ts",
+    "test": "node --test --test-reporter=spec \"tests/*.test.ts\""
+  },
+  "keywords": [
+    "texas-holdem",
+    "poker",
+    "gto",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "poker-trainer",
+    "monte-carlo"
+  ]
+}

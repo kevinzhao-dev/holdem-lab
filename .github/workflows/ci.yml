@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [24.x]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run Engine, Analytics, Security & API Tests
+        run: node --test --test-reporter=spec "tests/*.test.ts"
+      - name: Syntax-Check Frontend ES Modules
+        run: |
+          for f in public/js/*.js; do
+            node --check "$f"
+          done
