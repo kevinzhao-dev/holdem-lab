@@ -112,8 +112,9 @@ test('Decision engine: fold is the 0 EV baseline, and the call EV matches pot od
 
 test('Orphaned pot slice (all contributors folded) goes to the best live hand', () => {
   const state = sixMaxHand();
+  // Only seats 0 and 1 stay live; everyone else (including the random-carded seat 2) is folded.
   for (const s of state.seats) {
-    s.folded = s.seatIndex > 2;
+    s.folded = s.seatIndex > 1;
     s.totalCommitted = 0;
   }
   state.seats[0].totalCommitted = 100;
