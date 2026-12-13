@@ -290,7 +290,7 @@ export function renderPokerTable(view, aiThinkingSeatIndex) {
   const betsHtml = [];
   view.seats.forEach((seat, idx) => {
     const ang = angles[idx] ?? 90;
-    const pos = polar(ang, 41, 38.5);
+    const pos = polar(ang, 41, 37);
     const isActing = view.handActive && view.actingSeatIndex === seat.seatIndex;
     const isThinking = aiThinkingSeatIndex === seat.seatIndex;
     const won = winnerAmounts.get(seat.seatIndex);
