@@ -206,3 +206,39 @@ test('Heads-up uses heads-up ranges: button opens ~80%, BB defends wide', async 
   applyAction(state, 0, 'raise', 2.5 * state.config.bigBlind);
   assert.ok(inferSeatRange(state, 0, []).widthPct > 65);
 });
+
+test('AI reaction time: inside the range, easy spots fast, hard spots slow', async () => {
+  const { decisionDifficulty, normalizeReaction, reactionDelayMs } = await import('../src/ai/thinkTime.ts');
+  assert.deepEqual(normalizeReaction(20000, 1000), { minMs: 1000, maxMs: 20000 }, 'swapped bounds are fixed');
+  assert.deepEqual(normalizeReaction(-5, 999999), { minMs: 0, maxMs: 60000 }, 'clamped to 0–60s');
+
+  const range = { minMs: 1000, maxMs: 20000 };
+  for (const d of [0, 0.3, 0.7, 1]) {
+    for (let i = 0; i < 50; i++) {
+      const ms = reactionDelayMs(d, range);
+      assert.ok(ms >= range.minMs && ms <= range.maxMs, `delay ${ms} outside range`);
+    }
+  }
+  assert.ok(reactionDelayMs(0.05, range, () => 0.5) < reactionDelayMs(0.9, range, () => 0.5));
+
+  // Easy: folding trash preflop when unopened
+  const easy = sixMaxHand();
+  easy.seats[3].holeCards = cards(['7c', '2d']);
+  const dEasy = decisionDifficulty(easy, 3, 'fold');
+
+  // Hard: river, facing a pot-sized bet with a bluff-catcher, call puts most of the stack in
+  const hard = createInitialGameState('heads-up');
+  startNewHand(hard, 0);
+  for (let i = 0; i < 6; i++) {
+    const idx = hard.actingSeatIndex!;
+    applyAction(hard, idx, hard.street === 'preflop' && idx === 0 ? 'call' : 'check');
+  }
+  assert.equal(hard.street, 'river');
+  hard.seats[0].holeCards = cards(['Jd', 'Tc']);
+  hard.seats[1].holeCards = cards(['2c', '3d']);
+  hard.board = cards(['Js', '8s', '4h', '9d', '2s']);
+  applyAction(hard, 1, 'bet', hard.seats[1].chips);
+  const dHard = decisionDifficulty(hard, 0, 'call');
+  assert.ok(dEasy < 0.2, `easy difficulty ${dEasy}`);
+  assert.ok(dHard > 0.6, `hard difficulty ${dHard}`);
+});

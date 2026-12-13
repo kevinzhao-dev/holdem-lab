@@ -20,6 +20,64 @@ let busy = false; // prevents double-submits (key repeat, double clicks)
 const ACTION_ZH = { fold: '棄牌', check: '過牌', call: '跟注', bet: '下注', raise: '加注', 'all-in': '全下' };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * AI reaction time. The server picks a delay inside the user's [min, max] range from how hard the
+ * decision was (`thinkMs`); the client reveals the action only once that time has passed.
+ */
+let reaction = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem('holdemlab.reaction') ?? 'null');
+    if (saved && Number.isFinite(saved.minMs) && Number.isFinite(saved.maxMs)) return saved;
+  } catch {
+    // ignore corrupt value
+  }
+  return null;
+})();
+let skipWait = null;
+
+const secs = (ms) => {
+  const s = ms / 1000;
+  return Number.isInteger(s) ? String(s) : s.toFixed(1);
+};
+
+function renderReactionControl(range) {
+  if (!range) return;
+  document.getElementById('reaction-label').textContent = `${secs(range.minMs)}–${secs(range.maxMs)} 秒`;
+  const minEl = document.getElementById('reaction-min');
+  const maxEl = document.getElementById('reaction-max');
+  if (document.activeElement !== minEl) minEl.value = secs(range.minMs);
+  if (document.activeElement !== maxEl) maxEl.value = secs(range.maxMs);
+  document.querySelectorAll('.rp-presets button').forEach((b) => {
+    b.classList.toggle('active', Number(b.dataset.min) * 1000 === range.minMs && Number(b.dataset.max) * 1000 === range.maxMs);
+  });
+}
+
+async function applyReaction(minMs, maxMs) {
+  try {
+    const view = await api('/api/config/reaction', 'POST', { minMs, maxMs });
+    reaction = view.reaction;
+    localStorage.setItem('holdemlab.reaction', JSON.stringify(reaction));
+    currentView = { ...currentView, reaction };
+    renderReactionControl(reaction);
+  } catch (err) {
+    showToast(`反應時間設定失敗：${err.message}`);
+  }
+}
+
+/** Waits `ms` while a seat-timer ticks; Space (skipWait) ends the wait early. */
+function waitOrSkip(ms) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      skipWait = null;
+      resolve();
+    }
+    skipWait = done;
+  });
+}
+
 async function api(url, method = 'GET', body = null) {
   const opts = { method, headers: { 'Content-Type': 'application/json' } };
   if (body !== null) opts.body = JSON.stringify(body);
@@ -59,6 +117,7 @@ function renderAll(view) {
   document.getElementById('coach-mode-toggle').checked = Boolean(view.config.coachMode);
 
   renderPokerTable(view, aiThinkingSeatIndex);
+  renderReactionControl(view.reaction);
   document.getElementById('btn-exit-scenario')?.addEventListener('click', () => dealNextHand());
   renderActionDock(view);
 
@@ -140,7 +199,7 @@ function renderActionDock(view) {
     const acting = view.seats[view.actingSeatIndex];
     const prov = acting?.aiConfig?.provider;
     statusText.innerHTML = acting
-      ? `<span class="dots" style="color:var(--sky)"><span></span><span></span><span></span></span> 等待 ${escapeHtml(acting.name)}${prov && prov !== 'builtin-gto' ? `（${PROVIDER_SHORT[prov]}）` : ''} 行動…`
+      ? `<span class="dots" style="color:var(--sky)"><span></span><span></span><span></span></span> 等待 ${escapeHtml(acting.name)}${prov && prov !== 'builtin-gto' ? `（${PROVIDER_SHORT[prov]}）` : ''} 行動… <span class="skip-hint">按 <kbd>Space</kbd> 跳過等待</span>`
       : '牌局推進中…';
     return;
   }
@@ -253,17 +312,30 @@ async function runAITurnsLoop() {
       renderPokerTable(currentView, aiThinkingSeatIndex);
       renderActionDock(currentView);
 
-      const actingSeat = currentView.seats[aiThinkingSeatIndex];
-      const builtin = (actingSeat?.aiConfig?.provider ?? 'builtin-gto') === 'builtin-gto';
       const startedAt = Date.now();
       const prevStreet = currentView.street;
-      const res = await api('/api/hand/step-ai', 'POST');
-      // Human-readable pacing for the instant built-in engine
-      if (builtin) await sleep(Math.max(0, 520 - (Date.now() - startedAt)));
+      // Seat timer: counts the seconds this player has been "thinking"
+      const tick = setInterval(() => {
+        const el = document.querySelector('.seat-thinking .think-secs');
+        const s = Math.floor((Date.now() - startedAt) / 1000);
+        if (el) el.textContent = s >= 1 ? `${s}s` : '';
+      }, 250);
+      let res;
+      try {
+        res = await api('/api/hand/step-ai', 'POST');
+        // Reveal no sooner than the difficulty-based reaction time (slower harnesses are never cut short)
+        await waitOrSkip((res.thinkMs ?? 0) - (Date.now() - startedAt));
+      } finally {
+        clearInterval(tick);
+        skipWait = null;
+      }
       aiThinkingSeatIndex = null;
       renderAll(res.state);
       if (!res.acted) break;
-      if (res.state.street !== prevStreet && res.state.handActive) await sleep(450);
+      if (res.state.street !== prevStreet && res.state.handActive) {
+        const minMs = currentView.reaction?.minMs ?? 800;
+        await sleep(Math.min(1300, Math.max(450, minMs * 0.8 + 350)));
+      }
     }
   } catch (err) {
     aiThinkingSeatIndex = null;
@@ -372,6 +444,30 @@ function setupEventListeners() {
     localStorage.setItem('holdemlab.fourColor', e.target.checked ? '1' : '0');
   });
 
+  // Reaction-time popover
+  const reactionBtn = document.getElementById('btn-reaction');
+  const reactionPop = document.getElementById('reaction-pop');
+  const togglePop = (open) => {
+    reactionPop.classList.toggle('hidden', !open);
+    reactionBtn.setAttribute('aria-expanded', String(open));
+  };
+  reactionBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    togglePop(reactionPop.classList.contains('hidden'));
+  });
+  reactionPop.addEventListener('click', (e) => e.stopPropagation());
+  document.addEventListener('click', () => togglePop(false));
+  document.querySelectorAll('.rp-presets button').forEach((b) =>
+    b.addEventListener('click', () => applyReaction(Number(b.dataset.min) * 1000, Number(b.dataset.max) * 1000)),
+  );
+  const onRangeInput = () => {
+    const min = Number(document.getElementById('reaction-min').value);
+    const max = Number(document.getElementById('reaction-max').value);
+    if (Number.isFinite(min) && Number.isFinite(max)) applyReaction(Math.round(min * 1000), Math.round(max * 1000));
+  };
+  document.getElementById('reaction-min').addEventListener('change', onRangeInput);
+  document.getElementById('reaction-max').addEventListener('change', onRangeInput);
+
   document.getElementById('coach-mode-toggle').addEventListener('change', async (e) => {
     const view = await api('/api/config/coach', 'POST', { enabled: e.target.checked });
     renderAll(view);
@@ -426,6 +522,12 @@ function setupEventListeners() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
+      document.getElementById('reaction-pop').classList.add('hidden');
+      return;
+    }
+    if (e.key === ' ' && skipWait && !['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) {
+      e.preventDefault();
+      skipWait();
       return;
     }
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) && e.target.type !== 'range') return;
@@ -460,7 +562,12 @@ function setupEventListeners() {
 async function init() {
   setupEventListeners();
   try {
-    const view = await api('/api/state');
+    let view = await api('/api/state');
+    // Push the saved reaction range to the server (it keeps its own default otherwise)
+    if (reaction && (reaction.minMs !== view.reaction?.minMs || reaction.maxMs !== view.reaction?.maxMs)) {
+      view = await api('/api/config/reaction', 'POST', reaction);
+    }
+    reaction = view.reaction;
     renderAll(view);
     if (view.isAiTurn) await runAITurnsLoop();
   } catch (err) {

@@ -94,6 +94,51 @@ function localizeAction(lastAction) {
   return `${zh}${rest.length ? ` ${fmt(rest.join(' '))}` : ''}`;
 }
 
+const ACT_VERB_ZH = { fold: '棄牌', check: '過牌', call: '跟注', bet: '下注', raise: '加注到', 'all-in': '全下' };
+const STREET_ZH = { preflop: '翻牌前', flop: '翻牌', turn: '轉牌', river: '河牌', showdown: '攤牌' };
+
+/** "跟注 38" / "加注到 114" / "全下 965" from an ActionRecord. */
+export function describeAction(a) {
+  const amt = a.type === 'call' ? a.amount : ['bet', 'raise', 'all-in'].includes(a.type) ? a.totalStreetBet : 0;
+  return `${ACT_VERB_ZH[a.type] ?? a.type}${amt ? ` ${fmt(amt)}` : ''}`;
+}
+
+const shortName = (name) => String(name ?? '').split(' · ')[0];
+
+let lastLatestKey = '';
+
+/** One-line running log of this hand's actions (strip under the table), newest on the right. */
+function renderActionLog(view, latestFresh) {
+  const el = document.getElementById('action-log');
+  if (!el) return;
+  if (view.handNumber === 0 || view.actions.length === 0) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const items = [];
+  let street = null;
+  view.actions.forEach((a, i) => {
+    if (a.street !== street) {
+      street = a.street;
+      items.push(`<span class="log-street">${STREET_ZH[a.street] ?? a.street}</span>`);
+    }
+    const isLatest = i === view.actions.length - 1;
+    const hero = a.seatIndex === view.heroSeatIndex;
+    items.push(
+      `<span class="log-row ${isLatest ? 'latest' : ''} ${isLatest && latestFresh ? 'fresh' : ''}">` +
+        `<span class="log-pos">${a.position}</span>` +
+        `<span class="log-name ${hero ? 'hero' : ''}">${escapeHtml(hero ? '你' : shortName(a.playerName))}</span>` +
+        `<span class="log-act ${actionClass(a.type)}">${escapeHtml(describeAction(a))}</span>` +
+        `</span>`,
+    );
+  });
+  el.classList.remove('hidden');
+  el.innerHTML = `<span class="log-title">本手行動</span><div class="log-track">${items.join('')}</div>`;
+  const track = el.querySelector('.log-track');
+  track.scrollLeft = track.scrollWidth;
+}
+
 function chipStackHtml(amount, bb) {
   const ratio = amount / Math.max(1, bb);
   const colors = ratio >= 50 ? ['c100', 'c500', 'c500'] : ratio >= 10 ? ['c25', 'c100', 'c100'] : ratio >= 3 ? ['c5', 'c25'] : ratio >= 1 ? ['c5'] : ['c1'];
@@ -220,6 +265,27 @@ export function renderPokerTable(view, aiThinkingSeatIndex) {
   const animateDeal = heroDealtKey !== lastHeroDealt && view.handActive;
   lastHeroDealt = heroDealtKey;
 
+  // Latest action: announced in the center and emphasized on the seat; animate only when new.
+  const latest = view.actions.length ? view.actions[view.actions.length - 1] : null;
+  const latestKey = `${handKey}:${view.actions.length}`;
+  const latestFresh = latestKey !== lastLatestKey;
+  lastLatestKey = latestKey;
+  const lastBySeat = new Map();
+  if (view.handActive) {
+    for (const a of view.actions) if (a.street === view.street) lastBySeat.set(a.seatIndex, a);
+  }
+  const announce = document.getElementById('action-announce');
+  if (announce) {
+    if (view.handActive && latest) {
+      const who = latest.seatIndex === view.heroSeatIndex ? '你' : shortName(latest.playerName);
+      const streetNote = latest.street !== view.street ? `<span class="ann-note">→ ${STREET_ZH[view.street] ?? ''}</span>` : '';
+      announce.innerHTML = `<span class="ann-inner ${latestFresh ? 'fresh' : ''}"><span class="ann-pos">${latest.position}</span>${escapeHtml(who)} <b class="${actionClass(latest.type)}">${escapeHtml(describeAction(latest))}</b>${streetNote}</span>`;
+    } else {
+      announce.innerHTML = '';
+    }
+  }
+  renderActionLog(view, latestFresh);
+
   const seatsHtml = [];
   const betsHtml = [];
   view.seats.forEach((seat, idx) => {
@@ -265,18 +331,23 @@ export function renderPokerTable(view, aiThinkingSeatIndex) {
     const talk = seat.lastThought?.tableTalk ? `<div class="seat-talk">「${escapeHtml(seat.lastThought.tableTalk)}」</div>` : '';
     let under = '';
     if (isThinking) {
-      under = `<div class="seat-thinking">${PROVIDER_SHORT[providerKey] ?? 'AI'} 思考中 <span class="dots"><span></span><span></span><span></span></span></div>`;
+      under = `<div class="seat-thinking">${PROVIDER_SHORT[providerKey] ?? 'AI'} 思考中 <span class="dots"><span></span><span></span><span></span></span><span class="think-secs"></span></div>`;
     } else if (showdownEvals.has(seat.seatIndex)) {
       under = `<div class="hand-label">${escapeHtml(showdownEvals.get(seat.seatIndex).categoryNameZh ?? '')}</div>`;
-    } else if (seat.lastAction && !(seat.streetBet > 0 && view.handActive && !seat.lastAction.startsWith('All'))) {
+    } else if (lastBySeat.has(seat.seatIndex)) {
+      // This street's action stays visible under the seat until the street ends
+      const a = lastBySeat.get(seat.seatIndex);
+      const isLatest = a === latest;
+      under = `<div class="seat-action ${actionClass(a.type)} ${isLatest ? 'latest' : ''} ${isLatest && latestFresh ? 'fresh' : ''}">${escapeHtml(describeAction(a))}</div>`;
+    } else if (seat.folded && view.handActive) {
+      under = `<div class="seat-action act-fold">棄牌</div>`;
+    } else if (seat.lastAction && (!view.handActive || view.street === 'preflop')) {
       under = `<div class="seat-action ${actionClass(seat.lastAction)}">${escapeHtml(localizeAction(seat.lastAction))}</div>`;
-    } else if (seat.lastAction && seat.lastAction.startsWith('All')) {
-      under = `<div class="seat-action act-allin">全下</div>`;
     }
 
     const showPos = view.handNumber > 0 && !seat.sittingOut;
     seatsHtml.push(`
-      <div class="seat ${isHero ? 'is-hero' : ''} ${!view.handActive && view.config.coachMode ? 'study' : ''} ${seat.folded && view.handNumber > 0 ? 'folded' : ''} ${seat.sittingOut ? 'sitting-out' : ''} ${isActing ? 'is-acting' : ''} ${won ? 'is-winner' : ''}"
+      <div class="seat ${isHero ? 'is-hero' : ''} ${!view.handActive && view.config.coachMode ? 'study' : ''} ${seat.folded && view.handNumber > 0 ? 'folded' : ''} ${seat.sittingOut ? 'sitting-out' : ''} ${isActing ? 'is-acting' : ''} ${won ? 'is-winner' : ''} ${latest && view.handActive && latest.seatIndex === seat.seatIndex ? 'just-acted' : ''}"
            style="left:${pos.left}%; top:${pos.top}%;">
         ${talk}
         <div class="seat-cards">${cardsHtml}</div>

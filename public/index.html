@@ -29,6 +29,26 @@
       </div>
 
       <div class="topbar-right">
+        <div class="reaction-ctl">
+          <button id="btn-reaction" class="speed-select" aria-haspopup="dialog" aria-expanded="false" title="AI 反應時間區間">
+            ⏱ <span id="reaction-label">0.8–4 秒</span>
+          </button>
+          <div id="reaction-pop" class="reaction-pop hidden" role="dialog" aria-label="AI 反應時間">
+            <div class="rp-title">AI 反應時間</div>
+            <p class="rp-desc">每位 AI 都會在這個區間內出手：簡單的決定接近最短時間，困難的決定（大注、河牌、選項勢均力敵）接近最長時間。AI 其實早就算好了，只是刻意等到時間到才出手。</p>
+            <div class="rp-presets">
+              <button type="button" data-min="0.3" data-max="1.5">快<small>0.3–1.5s</small></button>
+              <button type="button" data-min="0.8" data-max="4">標準<small>0.8–4s</small></button>
+              <button type="button" data-min="1.5" data-max="8">慢<small>1.5–8s</small></button>
+              <button type="button" data-min="1" data-max="20">擬真<small>1–20s</small></button>
+            </div>
+            <div class="rp-inputs">
+              <label>最短 <input type="number" id="reaction-min" min="0" max="60" step="0.5" /> 秒</label>
+              <label>最長 <input type="number" id="reaction-max" min="0" max="60" step="0.5" /> 秒</label>
+            </div>
+            <div class="rp-hint">AI 思考時按 <kbd>Space</kbd> 可跳過等待 · 調整後下一個動作立即生效</div>
+          </div>
+        </div>
         <label class="switch" title="開啟：即時顯示勝率、對手範圍、EV 與教練建議。關閉：模擬真人實戰，所有提示在本手結束後才揭曉。">
           <input type="checkbox" id="coach-mode-toggle" checked />
           <span class="track"></span>
@@ -61,6 +81,7 @@
               <div id="pot-display" class="pot-pill">底池 0</div>
             </div>
             <div id="side-pots" class="side-pots"></div>
+            <div id="action-announce" class="action-announce"></div>
             <div id="board-cards" class="board-cards"></div>
             <div id="winner-banner" class="center-result hidden"></div>
           </div>
@@ -69,6 +90,8 @@
           <div id="seats-layer" class="seats-layer"></div>
           <div id="feedback-toast" class="feedback-toast hidden"></div>
         </div>
+
+        <div id="action-log" class="action-log hidden" aria-label="本手行動紀錄"></div>
 
         <div id="action-dock" class="action-dock">
           <div id="dock-idle" class="dock-idle">

@@ -1,4 +1,5 @@
 import { requestAIDecision, requestDeepCoachReview, type CoachReviewResult } from '../ai/harnesses.ts';
+import { DEFAULT_REACTION, decisionDifficulty, normalizeReaction, reactionDelayMs, type ReactionRange } from '../ai/thinkTime.ts';
 import { PERSONA_LIST } from '../ai/personas.ts';
 import {
   auditHeroDecision,
@@ -94,6 +95,7 @@ export interface ClientGameView {
   activeScenarioId?: string;
   activeScenarioTitle?: string;
   tournament: TournamentStatus | null;
+  reaction: ReactionRange;
   legalActions: ReturnType<typeof getLegalActions>;
   coachSnapshot: LiveCoachSnapshot | null;
   heroLeaks: LeakDiagnostic[];
@@ -114,6 +116,8 @@ export class GameSessionManager {
   aiBusy = false;
   private scenarioBackup: ScenarioBackup | null = null;
   private eliminations: TournamentStatus['eliminations'] = [];
+  /** AI reaction-time range; survives table resets so the user's setting sticks. */
+  reaction: ReactionRange = { ...DEFAULT_REACTION };
 
   constructor(mode: GameMode = 'cash-6max') {
     this.state = createInitialGameState(mode);
@@ -276,7 +280,16 @@ export class GameSessionManager {
   /**
    * Executes exactly ONE AI seat's turn (so UI can smoothly show live per-seat thinking).
    */
-  async stepSingleAITurn(): Promise<{ acted: boolean; handSummary?: HandSummary }> {
+  setReactionRange(minMs: unknown, maxMs: unknown): ReactionRange {
+    this.reaction = normalizeReaction(minMs, maxMs);
+    return this.reaction;
+  }
+
+  /**
+   * `thinkMs` = how long after the request the client should reveal this action
+   * (difficulty-based, inside the reaction range).
+   */
+  async stepSingleAITurn(): Promise<{ acted: boolean; handSummary?: HandSummary; thinkMs?: number }> {
     if (this.aiBusy) return { acted: false };
     if (!this.state.handActive || this.state.actingSeatIndex === null) {
       return { acted: false };
@@ -288,6 +301,12 @@ export class GameSessionManager {
     this.aiBusy = true;
     try {
       const decision = await requestAIDecision(this.state, actingIdx);
+      let thinkMs = this.reaction.minMs;
+      try {
+        thinkMs = reactionDelayMs(decisionDifficulty(this.state, actingIdx, decision.action, decision.amount), this.reaction);
+      } catch {
+        // pacing must never break the hand
+      }
       const { handSummary } = applyAction(this.state, actingIdx, decision.action, decision.amount, {
         provider: decision.provider,
         latencyMs: decision.latencyMs,
@@ -296,7 +315,7 @@ export class GameSessionManager {
         fallbackUsed: decision.fallbackUsed,
       });
       if (handSummary) this.recordHandEnd(handSummary);
-      return { acted: true, handSummary };
+      return { acted: true, handSummary, thinkMs };
     } finally {
       this.aiBusy = false;
     }
@@ -444,6 +463,7 @@ export class GameSessionManager {
       activeScenarioId: this.state.activeScenarioId,
       activeScenarioTitle: this.state.activeScenarioTitle,
       tournament: this.getTournamentStatus(),
+      reaction: this.reaction,
       legalActions,
       coachSnapshot,
       heroLeaks: diagnoseHeroLeaks(hero.hud),

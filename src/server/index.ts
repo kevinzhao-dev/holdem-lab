@@ -101,9 +101,16 @@ export function createRequestHandler(session = new GameSessionManager('cash-6max
         const result = await session.stepSingleAITurn();
         return sendJson(res, 200, {
           acted: result.acted,
+          thinkMs: result.thinkMs ?? 0,
           state: session.getClientView(),
           handSummary: result.handSummary ?? null,
         });
+      }
+
+      if (path === '/api/config/reaction' && method === 'POST') {
+        const body = await readJsonBody<{ minMs?: number; maxMs?: number }>(req);
+        session.setReactionRange(body.minMs, body.maxMs);
+        return sendJson(res, 200, session.getClientView());
       }
 
       if (path === '/api/config/coach' && method === 'POST') {
